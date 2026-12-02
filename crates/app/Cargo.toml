@@ -1,0 +1,17 @@
+[package]
+name = "key-companion"
+description = "CLI shell for key-companion"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+key-companion-core = { workspace = true }
+key-companion-win = { workspace = true }
+clap = { workspace = true }
+ctrlc = { workspace = true }
+
+[lints]
+workspace = true
