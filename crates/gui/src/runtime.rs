@@ -1,0 +1,531 @@
+//! Dedicated audio + input worker thread.
+//!
+//! The worker owns the two non-`Send`/blocking pieces of the application:
+//! a [`WasapiBackend`] (COM apartment) and the [`KeyboardHookSource`] (a Win32
+//! low-level hook thread). All knob events and UI commands are funnelled into a
+//! single blocking channel, so the worker sleeps with 0% idle CPU and the GPUI
+//! foreground only ever wakes up for a [`RuntimeEvent`] snapshot.
+//!
+//! The hook emits on a `std::sync::mpsc` channel (its [`InputSource`] contract);
+//! a tiny bridge thread forwards those events into the same `async-channel` the
+//! UI uses for commands.
+
+use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use async_channel::{Receiver, Sender};
+use key_companion_core::audio::AudioBackend;
+use key_companion_core::config::{AppConfig, InputConfig, KnobRole};
+use key_companion_core::engine::{Engine, EngineSnapshot, KnobState};
+use key_companion_core::input::{InputHandle, InputSource};
+use key_companion_core::model::{AudioDeviceInfo, Balance, HidDeviceInfo, KnobEvent, KnobId};
+use key_companion_win::{KeyboardHookSource, WasapiBackend, list_hid_devices};
+
+/// Commands sent from the UI (or tray actions) to the worker thread.
+#[derive(Debug)]
+enum UiCommand {
+    AdjustVolume { knob: KnobId, delta: f32 },
+    AdjustBalance { knob: KnobId, delta: f32 },
+    ResetMix { knob: KnobId },
+    ToggleMute { knob: KnobId },
+    ApplyConfig(Box<AppConfig>),
+    RefreshDevices,
+    RefreshHid,
+    Shutdown,
+}
+
+/// Anything the worker consumes from the shared blocking channel.
+#[derive(Debug)]
+enum WorkerMessage {
+    Knob(KnobEvent),
+    Command(UiCommand),
+}
+
+/// Snapshots pushed from the worker to the GPUI foreground.
+#[derive(Debug)]
+pub(crate) enum RuntimeEvent {
+    /// Initial state after the backend, engine, and hook are up.
+    Loaded {
+        snapshot: EngineSnapshot,
+        muted: Vec<(KnobId, bool)>,
+        devices: Vec<AudioDeviceInfo>,
+        hid: Vec<HidDeviceInfo>,
+        warning: Option<String>,
+    },
+    /// Live knob state after a turn, press, or UI command.
+    Snapshot {
+        snapshot: EngineSnapshot,
+        muted: Vec<(KnobId, bool)>,
+    },
+    /// Refreshed audio endpoints.
+    Devices(Vec<AudioDeviceInfo>),
+    /// Refreshed HID devices.
+    Hid(Vec<HidDeviceInfo>),
+    /// A validated configuration was applied (and saved when possible).
+    Config {
+        config: AppConfig,
+        snapshot: EngineSnapshot,
+        muted: Vec<(KnobId, bool)>,
+        warning: Option<String>,
+    },
+    /// A non-fatal problem worth surfacing in the UI.
+    Warning(String),
+}
+
+/// Cloneable handle used by the UI to talk to the worker.
+#[derive(Clone)]
+pub(crate) struct RuntimeHandle {
+    commands: Sender<WorkerMessage>,
+    worker: Arc<Mutex<Option<JoinHandle<()>>>>,
+    bridge: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+impl RuntimeHandle {
+    fn send(&self, command: UiCommand) {
+        // A closed channel simply means the worker already shut down.
+        let _ = self.commands.send_blocking(WorkerMessage::Command(command));
+    }
+
+    pub(crate) fn adjust_volume(&self, knob: KnobId, delta: f32) {
+        self.send(UiCommand::AdjustVolume { knob, delta });
+    }
+
+    pub(crate) fn adjust_balance(&self, knob: KnobId, delta: f32) {
+        self.send(UiCommand::AdjustBalance { knob, delta });
+    }
+
+    pub(crate) fn reset_mix(&self, knob: KnobId) {
+        self.send(UiCommand::ResetMix { knob });
+    }
+
+    pub(crate) fn toggle_mute(&self, knob: KnobId) {
+        self.send(UiCommand::ToggleMute { knob });
+    }
+
+    pub(crate) fn apply_config(&self, config: AppConfig) {
+        self.send(UiCommand::ApplyConfig(Box::new(config)));
+    }
+
+    pub(crate) fn refresh_devices(&self) {
+        self.send(UiCommand::RefreshDevices);
+    }
+
+    pub(crate) fn refresh_hid(&self) {
+        self.send(UiCommand::RefreshHid);
+    }
+
+    /// Stops the worker, input hook, and COM apartment; idempotent.
+    pub(crate) fn shutdown(&self) {
+        self.send(UiCommand::Shutdown);
+        join_slot(&self.worker);
+        join_slot(&self.bridge);
+    }
+}
+
+/// Takes and joins a thread handle if it is still present.
+fn join_slot(slot: &Mutex<Option<JoinHandle<()>>>) {
+    let Ok(mut slot) = slot.lock() else {
+        return;
+    };
+    if let Some(handle) = slot.take() {
+        let _ = handle.join();
+    }
+}
+
+/// Starts the worker thread and returns its command handle plus the event feed.
+pub(crate) fn spawn(
+    config: AppConfig,
+    config_path: PathBuf,
+    initial_warning: Option<String>,
+) -> (RuntimeHandle, Receiver<RuntimeEvent>) {
+    let (commands, inbox) = async_channel::unbounded::<WorkerMessage>();
+    let (events_out, events_in) = async_channel::unbounded::<RuntimeEvent>();
+
+    // The keyboard hook insists on a `std::sync::mpsc::Sender`; the bridge
+    // thread turns that into the same blocking channel the worker sleeps on.
+    let (knob_tx, knob_rx) = mpsc::channel::<KnobEvent>();
+    let bridge_tx = commands.clone();
+    let bridge = thread::Builder::new()
+        .name("key-companion-input-bridge".to_owned())
+        .spawn(move || {
+            while let Ok(event) = knob_rx.recv() {
+                if bridge_tx.send_blocking(WorkerMessage::Knob(event)).is_err() {
+                    break;
+                }
+            }
+        });
+
+    let worker = thread::Builder::new()
+        .name("key-companion-runtime".to_owned())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                Worker::new(
+                    config,
+                    config_path,
+                    initial_warning,
+                    knob_tx,
+                    events_out.clone(),
+                )
+                .run(&inbox);
+            }));
+            if result.is_err() {
+                let _ = events_out.send_blocking(RuntimeEvent::Warning(
+                    "The audio worker stopped after an unexpected error.".to_owned(),
+                ));
+            }
+        });
+
+    let handle = RuntimeHandle {
+        commands,
+        worker: Arc::new(Mutex::new(worker.ok())),
+        bridge: Arc::new(Mutex::new(bridge.ok())),
+    };
+    (handle, events_in)
+}
+
+/// The worker's owned state. Constructed on the worker thread only.
+struct Worker {
+    config: AppConfig,
+    config_path: PathBuf,
+    engine: Option<Engine<WasapiBackend>>,
+    hook: Option<Box<dyn InputHandle>>,
+    knob_tx: mpsc::Sender<KnobEvent>,
+    out: Sender<RuntimeEvent>,
+    snapshot: EngineSnapshot,
+    muted: Vec<(KnobId, bool)>,
+    warning: Option<String>,
+}
+
+impl Worker {
+    fn new(
+        config: AppConfig,
+        config_path: PathBuf,
+        initial_warning: Option<String>,
+        knob_tx: mpsc::Sender<KnobEvent>,
+        out: Sender<RuntimeEvent>,
+    ) -> Self {
+        Self {
+            config,
+            config_path,
+            engine: None,
+            hook: None,
+            knob_tx,
+            out,
+            snapshot: empty_snapshot(),
+            muted: Vec::new(),
+            warning: initial_warning,
+        }
+    }
+
+    /// Boots the backend, engine, and input hook, then announces the result.
+    fn run(mut self, inbox: &Receiver<WorkerMessage>) {
+        self.boot();
+
+        while let Ok(message) = inbox.recv_blocking() {
+            let keep_running = match message {
+                WorkerMessage::Knob(event) => {
+                    self.handle_knob(event);
+                    true
+                }
+                WorkerMessage::Command(UiCommand::Shutdown) => false,
+                WorkerMessage::Command(command) => {
+                    self.handle_command(command);
+                    true
+                }
+            };
+            if !keep_running {
+                break;
+            }
+        }
+
+        if let Some(handle) = self.hook.take() {
+            let _ = handle.stop();
+        }
+        // Dropping `engine` releases COM, and dropping `knob_tx` closes the
+        // input channel so the bridge thread exits and can be joined.
+        drop(self.engine.take());
+        drop(self.knob_tx);
+    }
+
+    fn boot(&mut self) {
+        let mut devices = Vec::new();
+        match WasapiBackend::new() {
+            Ok(backend) => match backend.list_devices() {
+                Ok(list) => {
+                    devices = list;
+                    match Engine::new(self.config.clone(), backend) {
+                        Ok(engine) => self.engine = Some(engine),
+                        Err(error) => {
+                            self.warning = Some(format!(
+                                "The audio engine could not start: {error}. \
+                                 Knobs will not control audio until the configuration is fixed."
+                            ));
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.warning = Some(format!(
+                        "Windows audio endpoints could not be listed: {error}."
+                    ));
+                }
+            },
+            Err(error) => {
+                self.warning = Some(format!("Windows audio could not be initialized: {error}."));
+            }
+        }
+
+        self.start_input();
+        self.rebuild_snapshot();
+        let hid = list_hid_devices().unwrap_or_default();
+        let _ = self.out.send_blocking(RuntimeEvent::Loaded {
+            snapshot: self.snapshot.clone(),
+            muted: self.muted.clone(),
+            devices,
+            hid,
+            warning: self.warning.clone(),
+        });
+    }
+
+    /// (Re)installs the keyboard hook when the input configuration changed.
+    fn start_input(&mut self) {
+        if let Some(handle) = self.hook.take() {
+            let _ = handle.stop();
+        }
+
+        if matches!(self.config.input, InputConfig::RawHid) {
+            return;
+        }
+
+        let source = match KeyboardHookSource::from_input_config(&self.config.input) {
+            Ok(source) => source,
+            Err(error) => {
+                self.warn(format!(
+                    "The keyboard hook could not be configured: {error}"
+                ));
+                return;
+            }
+        };
+
+        match (Box::new(source) as Box<dyn InputSource>).start(self.knob_tx.clone()) {
+            Ok(handle) => self.hook = Some(handle),
+            Err(error) => {
+                self.warn(format!("The keyboard hook could not start: {error}"));
+            }
+        }
+    }
+
+    fn handle_knob(&mut self, event: KnobEvent) {
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        match engine.handle_event(event) {
+            Ok(_) => self.refresh(),
+            Err(error) => {
+                self.warn(format!("{}: {error}", event.knob));
+                self.refresh();
+            }
+        }
+    }
+
+    fn handle_command(&mut self, command: UiCommand) {
+        match command {
+            UiCommand::AdjustVolume { knob, delta } => {
+                let Some(KnobState::Volume { volume, .. }) = self.snapshot.knob(knob).copied()
+                else {
+                    return;
+                };
+                if let Some(engine) = self.engine.as_mut() {
+                    match engine.set_knob_volume(knob, volume.adjust(delta)) {
+                        Ok(_) => self.refresh(),
+                        Err(error) => self.warn(format!("{knob}: {error}")),
+                    }
+                }
+            }
+            UiCommand::AdjustBalance { knob, delta } => {
+                let Some(KnobState::DeviceMix { balance, .. }) = self.snapshot.knob(knob).copied()
+                else {
+                    return;
+                };
+                if let Some(engine) = self.engine.as_mut() {
+                    match engine.set_knob_balance(knob, balance.adjust(delta)) {
+                        Ok(_) => self.refresh(),
+                        Err(error) => self.warn(format!("{knob}: {error}")),
+                    }
+                }
+            }
+            UiCommand::ResetMix { knob } => {
+                if let Some(engine) = self.engine.as_mut() {
+                    match engine.set_knob_balance(knob, Balance::CENTER) {
+                        Ok(_) => self.refresh(),
+                        Err(error) => self.warn(format!("{knob}: {error}")),
+                    }
+                }
+            }
+            UiCommand::ToggleMute { knob } => self.toggle_mute(knob),
+            UiCommand::ApplyConfig(config) => self.apply_config(*config),
+            UiCommand::RefreshDevices => self.refresh_devices(),
+            UiCommand::RefreshHid => self.refresh_hid(),
+            UiCommand::Shutdown => {}
+        }
+    }
+
+    fn toggle_mute(&mut self, knob: KnobId) {
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        match engine.toggle_knob_mute(knob) {
+            Ok(_) => self.refresh(),
+            Err(error) => self.warn(format!("{knob}: {error}")),
+        }
+    }
+
+    fn apply_config(&mut self, config: AppConfig) {
+        if let Err(error) = config.validate() {
+            self.warn(format!("The configuration was rejected: {error}"));
+            return;
+        }
+
+        let input_changed = config.input != self.config.input;
+        let applied = match self.engine.as_mut() {
+            Some(engine) => match engine.apply_config(config.clone()) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    self.warn(format!("The configuration could not be applied: {error}"));
+                    return;
+                }
+            },
+            None => empty_snapshot(),
+        };
+
+        self.warning = None;
+        self.config = config;
+        let hook_missing =
+            self.hook.is_none() && matches!(&self.config.input, InputConfig::KeyboardHook { .. });
+        if input_changed || hook_missing {
+            self.start_input();
+        }
+
+        if let Err(error) = self.config.save_to_path(&self.config_path) {
+            self.warn(format!(
+                "The configuration was applied but could not be saved: {error}"
+            ));
+        }
+
+        self.snapshot = applied;
+        self.recompute_state();
+
+        let _ = self.out.send_blocking(RuntimeEvent::Config {
+            config: self.config.clone(),
+            snapshot: self.snapshot.clone(),
+            muted: self.muted.clone(),
+            warning: self.warning.clone(),
+        });
+    }
+
+    fn refresh_devices(&mut self) {
+        let devices = match self.engine.as_ref() {
+            Some(engine) => engine.backend().list_devices(),
+            None => Ok(Vec::new()),
+        };
+        match devices {
+            Ok(devices) => {
+                let _ = self.out.send_blocking(RuntimeEvent::Devices(devices));
+            }
+            Err(error) => self.warn(format!("Audio devices could not be refreshed: {error}")),
+        }
+    }
+
+    fn refresh_hid(&mut self) {
+        match list_hid_devices() {
+            Ok(devices) => {
+                let _ = self.out.send_blocking(RuntimeEvent::Hid(devices));
+            }
+            Err(error) => self.warn(format!("HID devices could not be refreshed: {error}")),
+        }
+    }
+
+    /// Rebuilds the cached snapshot and mute map, then notifies the UI.
+    fn refresh(&mut self) {
+        self.rebuild_snapshot();
+        let _ = self.out.send_blocking(RuntimeEvent::Snapshot {
+            snapshot: self.snapshot.clone(),
+            muted: self.muted.clone(),
+        });
+    }
+
+    /// Updates the cached snapshot and mute map without emitting an event.
+    fn rebuild_snapshot(&mut self) {
+        let snapshot = match self.engine.as_ref() {
+            Some(engine) => match engine.snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    self.warn(format!("Audio state could not be read: {error}"));
+                    self.snapshot.clone()
+                }
+            },
+            None => empty_snapshot(),
+        };
+        self.snapshot = snapshot;
+        self.recompute_state();
+    }
+
+    fn recompute_state(&mut self) {
+        self.muted = compute_mutes(self.engine.as_ref(), &self.config, &self.snapshot);
+    }
+
+    fn warn(&mut self, message: String) {
+        self.warning = Some(message.clone());
+        let _ = self.out.send_blocking(RuntimeEvent::Warning(message));
+    }
+}
+
+/// Computes which knobs are currently muted, for tray checkmarks.
+fn compute_mutes(
+    engine: Option<&Engine<WasapiBackend>>,
+    config: &AppConfig,
+    snapshot: &EngineSnapshot,
+) -> Vec<(KnobId, bool)> {
+    let Some(engine) = engine else {
+        return Vec::new();
+    };
+
+    config
+        .knobs
+        .iter()
+        .filter_map(|entry| match &entry.role {
+            KnobRole::Volume { .. } => Some((
+                entry.id,
+                match snapshot.knob(entry.id) {
+                    Some(KnobState::Volume { muted, .. }) => *muted,
+                    _ => false,
+                },
+            )),
+            KnobRole::DeviceMix { left, right, .. } => Some((
+                entry.id,
+                engine.backend().get_mute(left).unwrap_or(false)
+                    && engine.backend().get_mute(right).unwrap_or(false),
+            )),
+            KnobRole::Unassigned => None,
+        })
+        .collect()
+}
+
+/// An empty snapshot, used when no audio backend is available.
+pub(crate) fn empty_snapshot() -> EngineSnapshot {
+    EngineSnapshot { knobs: Vec::new() }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::empty_snapshot;
+
+    #[test]
+    fn empty_snapshot_has_no_knobs() {
+        assert_eq!(empty_snapshot().knobs.len(), 0);
+    }
+}

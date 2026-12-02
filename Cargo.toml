@@ -1,0 +1,58 @@
+[workspace]
+members = ["crates/core", "crates/app", "crates/win", "crates/gui"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+key-companion-core = { path = "crates/core" }
+key-companion-win = { path = "crates/win" }
+windows = { version = "0.62", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    # Required for `PROPVARIANT` (and its safe `Drop`/`Display` impls) in `windows 0.62`.
+    "Win32_System_Variant",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_UI_Shell_PropertiesSystem",
+    # Required for the low-level keyboard hook (`WH_KEYBOARD_LL`) input backend.
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = "0.8"
+ctrlc = "3"
+hidapi = { version = "2", default-features = false, features = ["windows-native"] }
+clap = { version = "4", default-features = false, features = [
+    "std",
+    "derive",
+    "help",
+    "usage",
+] }
+gpui-kit = "0.6"
+tray-icon = { version = "0.27", default-features = false }
+async-channel = "2"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
