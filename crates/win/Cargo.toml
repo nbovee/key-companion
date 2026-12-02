@@ -1,0 +1,16 @@
+[package]
+name = "key-companion-win"
+description = "Windows Core Audio (WASAPI) backend for key-companion"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+key-companion-core = { workspace = true }
+windows = { workspace = true }
+hidapi = { workspace = true }
+
+[lints]
+workspace = true
