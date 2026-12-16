@@ -23,6 +23,51 @@ use key_companion_core::audio::AudioBackend;
 use key_companion_core::error::{Error, Result};
 use key_companion_core::model::{AudioDeviceInfo, EndpointTarget, Volume};
 
+/// Notifications emitted by Windows Core Audio when endpoints or levels change
+/// outside `key-companion`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioChangeEvent {
+    /// Another application (or Windows itself) changed volume or mute on a
+    /// watched audio endpoint.
+    VolumeOrMuteChanged,
+    /// The set of active audio devices or a system default endpoint changed.
+    DevicesChanged,
+}
+
+/// Event-driven watcher for external WASAPI volume/mute changes and device
+/// hotplug or default-device switches.
+///
+/// Construct one on the same COM-initialized thread as [`WasapiBackend`].
+/// Every COM callback is cleanly unregistered on drop; idle CPU usage is 0%.
+pub struct AudioWatcher {
+    inner: ffi::AudioWatcherInner,
+}
+
+impl std::fmt::Debug for AudioWatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioWatcher").finish_non_exhaustive()
+    }
+}
+
+impl AudioWatcher {
+    /// Registers an `IMMNotificationClient` and invokes `on_change` whenever
+    /// Windows reports a device or external volume/mute change.
+    pub fn new(on_change: std::sync::Arc<dyn Fn(AudioChangeEvent) + Send + Sync>) -> Result<Self> {
+        Ok(Self {
+            inner: ffi::AudioWatcherInner::new(on_change)?,
+        })
+    }
+
+    /// Subscribes to external volume/mute notifications for all currently
+    /// active endpoints referenced by `targets`.
+    ///
+    /// Missing or unplugged targets are skipped silently so device removal
+    /// never disrupts watching the remaining endpoints.
+    pub fn watch_targets(&mut self, targets: &[EndpointTarget]) {
+        self.inner.watch_targets(targets);
+    }
+}
+
 /// `WASAPI`-backed [`AudioBackend`] for the active playback and recording endpoints.
 ///
 /// Construct one with [`WasapiBackend::new`] on the thread that will use it.
@@ -161,7 +206,9 @@ fn backend_error(context: &str, error: &windows::core::Error) -> Error {
 /// ownership and lifetime expectations of the Windows API involved.
 #[allow(unsafe_code)]
 mod ffi {
+    use std::collections::HashSet;
     use std::marker::PhantomData;
+    use std::sync::Arc;
 
     use key_companion_core::error::{Error, Result};
     use key_companion_core::model::{
@@ -169,18 +216,30 @@ mod ffi {
     };
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
-    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::Endpoints::{
+        IAudioEndpointVolume, IAudioEndpointVolumeCallback,
+    };
     use windows::Win32::Media::Audio::{
-        DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-        eCapture, eCommunications, eConsole, eRender,
+        DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator,
+        IMMNotificationClient, MMDeviceEnumerator, eCapture, eCommunications, eConsole, eRender,
     };
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         CoUninitialize, STGM_READ,
     };
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::core::{GUID, PCWSTR, PWSTR};
 
-    use super::{backend_error, device_display_name, is_device_not_found, resolve_device_by_name};
+    use super::{
+        AudioChangeEvent, backend_error, device_display_name, is_device_not_found,
+        resolve_device_by_name,
+    };
+
+    /// Stable event-context GUID passed on every `SetMasterVolumeLevelScalar`
+    /// and `SetMute` call made by `key-companion`, so our
+    /// `IAudioEndpointVolumeCallback` ignores self-originated writes and only
+    /// reacts to external apps or Windows UI changes.
+    static KEY_COMPANION_EVENT_CONTEXT: GUID =
+        GUID::from_u128(0x9A6E_3C14_82B1_4E70_A1F2_5C8D_7B4E_1093);
 
     /// Keeps COM initialized for exactly as long as this guard lives.
     ///
@@ -468,11 +527,15 @@ mod ffi {
     /// Writes the master volume scalar.
     pub(super) fn set_volume(target: &EndpointTarget, volume: Volume) -> Result<()> {
         let endpoint = endpoint_volume(target)?;
-        // SAFETY: `endpoint` is a live `IAudioEndpointVolume`; a null event-context pointer
-        // is explicitly permitted by the API, and `Volume` guarantees the scalar is finite
-        // and within `[0.0, 1.0]`.
-        unsafe { endpoint.SetMasterVolumeLevelScalar(volume.as_f32(), std::ptr::null()) }
-            .map_err(|error| backend_error("failed to set the master volume", &error))
+        // SAFETY: `endpoint` is a live `IAudioEndpointVolume`; passing a pointer
+        // to our static `KEY_COMPANION_EVENT_CONTEXT` GUID tags self-originated
+        // changes so `IAudioEndpointVolumeCallback` ignores them, and `Volume`
+        // guarantees the scalar is finite and within `[0.0, 1.0]`.
+        unsafe {
+            endpoint
+                .SetMasterVolumeLevelScalar(volume.as_f32(), &raw const KEY_COMPANION_EVENT_CONTEXT)
+        }
+        .map_err(|error| backend_error("failed to set the master volume", &error))
     }
 
     /// Reads the endpoint's mute flag.
@@ -488,10 +551,188 @@ mod ffi {
     /// Writes the endpoint's mute flag.
     pub(super) fn set_mute(target: &EndpointTarget, muted: bool) -> Result<()> {
         let endpoint = endpoint_volume(target)?;
-        // SAFETY: `endpoint` is a live `IAudioEndpointVolume`; a null event-context pointer
-        // is explicitly permitted by the API.
-        unsafe { endpoint.SetMute(muted, std::ptr::null()) }
+        // SAFETY: `endpoint` is a live `IAudioEndpointVolume`; passing a pointer
+        // to our static `KEY_COMPANION_EVENT_CONTEXT` GUID tags self-originated
+        // changes so `IAudioEndpointVolumeCallback` ignores them.
+        unsafe { endpoint.SetMute(muted, &raw const KEY_COMPANION_EVENT_CONTEXT) }
             .map_err(|error| backend_error("failed to set the mute state", &error))
+    }
+
+    #[allow(clippy::inline_always, clippy::ref_as_ptr)]
+    mod callbacks {
+        use std::sync::Arc;
+
+        use windows::Win32::Foundation::PROPERTYKEY;
+        use windows::Win32::Media::Audio::Endpoints::{
+            IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+        };
+        use windows::Win32::Media::Audio::{
+            AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, EDataFlow, ERole, IMMNotificationClient,
+            IMMNotificationClient_Impl,
+        };
+        use windows::core::{PCWSTR, implement};
+
+        use super::{AudioChangeEvent, KEY_COMPANION_EVENT_CONTEXT};
+
+        /// COM callback for device hotplug, state changes, and default-device switches.
+        #[implement(IMMNotificationClient)]
+        pub(super) struct DeviceNotificationClient {
+            pub(super) on_change: Arc<dyn Fn(AudioChangeEvent) + Send + Sync>,
+        }
+
+        impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
+            fn OnDeviceStateChanged(
+                &self,
+                _pwstrdeviceid: &PCWSTR,
+                _dwnewstate: DEVICE_STATE,
+            ) -> windows::core::Result<()> {
+                (self.on_change)(AudioChangeEvent::DevicesChanged);
+                Ok(())
+            }
+
+            fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+                (self.on_change)(AudioChangeEvent::DevicesChanged);
+                Ok(())
+            }
+
+            fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+                (self.on_change)(AudioChangeEvent::DevicesChanged);
+                Ok(())
+            }
+
+            fn OnDefaultDeviceChanged(
+                &self,
+                _flow: EDataFlow,
+                _role: ERole,
+                _pwstrdefaultdeviceid: &PCWSTR,
+            ) -> windows::core::Result<()> {
+                (self.on_change)(AudioChangeEvent::DevicesChanged);
+                Ok(())
+            }
+
+            fn OnPropertyValueChanged(
+                &self,
+                _pwstrdeviceid: &PCWSTR,
+                _key: &PROPERTYKEY,
+            ) -> windows::core::Result<()> {
+                Ok(())
+            }
+        }
+
+        /// COM callback for external volume/mute changes on one audio endpoint.
+        #[implement(IAudioEndpointVolumeCallback)]
+        pub(super) struct VolumeNotificationClient {
+            pub(super) on_change: Arc<dyn Fn(AudioChangeEvent) + Send + Sync>,
+        }
+
+        impl IAudioEndpointVolumeCallback_Impl for VolumeNotificationClient_Impl {
+            fn OnNotify(
+                &self,
+                pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA,
+            ) -> windows::core::Result<()> {
+                if pnotify.is_null() {
+                    return Ok(());
+                }
+                // SAFETY: Windows guarantees `pnotify` points to a valid
+                // `AUDIO_VOLUME_NOTIFICATION_DATA` struct for the duration of
+                // `OnNotify`. We only read the `guidEventContext` field.
+                let context = unsafe { (*pnotify).guidEventContext };
+                if context != KEY_COMPANION_EVENT_CONTEXT {
+                    (self.on_change)(AudioChangeEvent::VolumeOrMuteChanged);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    use callbacks::{DeviceNotificationClient, VolumeNotificationClient};
+
+    /// Manages COM notification registrations and unregisters them cleanly on drop.
+    pub(super) struct AudioWatcherInner {
+        enumerator: IMMDeviceEnumerator,
+        device_client: IMMNotificationClient,
+        on_change: Arc<dyn Fn(AudioChangeEvent) + Send + Sync>,
+        watched: Vec<(IAudioEndpointVolume, IAudioEndpointVolumeCallback)>,
+        _not_send: PhantomData<*mut ()>,
+    }
+
+    impl AudioWatcherInner {
+        pub(super) fn new(on_change: Arc<dyn Fn(AudioChangeEvent) + Send + Sync>) -> Result<Self> {
+            let enumerator = create_enumerator()?;
+            let device_client: IMMNotificationClient = DeviceNotificationClient {
+                on_change: Arc::clone(&on_change),
+            }
+            .into();
+
+            // SAFETY: `enumerator` and `device_client` are live COM interfaces;
+            // the client stays registered until `Drop` calls
+            // `UnregisterEndpointNotificationCallback`.
+            unsafe { enumerator.RegisterEndpointNotificationCallback(&device_client) }.map_err(
+                |error| backend_error("failed to register audio device notifications", &error),
+            )?;
+
+            Ok(Self {
+                enumerator,
+                device_client,
+                on_change,
+                watched: Vec::new(),
+                _not_send: PhantomData,
+            })
+        }
+
+        pub(super) fn watch_targets(&mut self, targets: &[EndpointTarget]) {
+            self.clear_volume_callbacks();
+
+            let mut seen_ids = HashSet::new();
+            for target in targets {
+                let Ok(device) = resolve_device(target) else {
+                    continue;
+                };
+                let Ok(id) = device_id(&device) else {
+                    continue;
+                };
+                if !seen_ids.insert(id) {
+                    continue;
+                }
+                // SAFETY: `device` is a live `IMMDevice`; `Activate` returns an
+                // owned `IAudioEndpointVolume` interface.
+                let Ok(endpoint) =
+                    (unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) })
+                else {
+                    continue;
+                };
+                let callback: IAudioEndpointVolumeCallback = VolumeNotificationClient {
+                    on_change: Arc::clone(&self.on_change),
+                }
+                .into();
+                // SAFETY: `endpoint` and `callback` are live COM interfaces;
+                // both are stored together in `self.watched` and unregistered in
+                // `clear_volume_callbacks` / `Drop`.
+                if unsafe { endpoint.RegisterControlChangeNotify(&callback) }.is_ok() {
+                    self.watched.push((endpoint, callback));
+                }
+            }
+        }
+
+        fn clear_volume_callbacks(&mut self) {
+            for (endpoint, callback) in self.watched.drain(..) {
+                // SAFETY: `callback` was registered on `endpoint` via
+                // `RegisterControlChangeNotify` and both interfaces are live.
+                let _ = unsafe { endpoint.UnregisterControlChangeNotify(&callback) };
+            }
+        }
+    }
+
+    impl Drop for AudioWatcherInner {
+        fn drop(&mut self) {
+            self.clear_volume_callbacks();
+            // SAFETY: `device_client` was registered on `enumerator` in `new`
+            // and both COM interfaces remain live until this `Drop` completes.
+            let _ = unsafe {
+                self.enumerator
+                    .UnregisterEndpointNotificationCallback(&self.device_client)
+            };
+        }
     }
 }
 
@@ -685,5 +926,14 @@ mod tests {
                 by_id.percent()
             );
         }
+
+        let mut watcher = super::AudioWatcher::new(std::sync::Arc::new(|_| {}))
+            .expect("registering WASAPI audio notifications should succeed");
+        watcher.watch_targets(&[
+            EndpointTarget::DefaultRender,
+            EndpointTarget::DefaultCommunicationsRender,
+            EndpointTarget::DefaultCapture,
+        ]);
+        drop(watcher);
     }
 }

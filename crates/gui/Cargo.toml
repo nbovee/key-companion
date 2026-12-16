@@ -19,5 +19,8 @@ tray-icon = { workspace = true }
 ctrlc = { workspace = true }
 async-channel = { workspace = true }
 
+[build-dependencies]
+winresource = { workspace = true }
+
 [lints]
 workspace = true

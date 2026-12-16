@@ -13,5 +13,8 @@ key-companion-win = { workspace = true }
 clap = { workspace = true }
 ctrlc = { workspace = true }
 
+[build-dependencies]
+winresource = { workspace = true }
+
 [lints]
 workspace = true

@@ -98,6 +98,10 @@ pub(crate) struct AppState {
     pub(crate) warning: Option<String>,
     /// Where configuration is loaded from and auto-saved to.
     pub(crate) config_path: PathBuf,
+    /// Where runtime diagnostics are logged.
+    pub(crate) log_path: PathBuf,
+    /// Whether Key Companion is registered to launch at Windows login.
+    pub(crate) autostart: bool,
     /// The open settings window, if any.
     pub(crate) window: Option<WindowHandle<MainWindow>>,
     /// Command channel to the audio/input worker.
@@ -114,6 +118,8 @@ impl AppState {
     pub(crate) fn new(
         config: AppConfig,
         config_path: PathBuf,
+        log_path: PathBuf,
+        autostart: bool,
         runtime: RuntimeHandle,
         warning: Option<String>,
     ) -> Self {
@@ -125,6 +131,8 @@ impl AppState {
             hid_devices: Vec::new(),
             warning,
             config_path,
+            log_path,
+            autostart,
             window: None,
             runtime,
             open_picker: None,
@@ -336,6 +344,30 @@ impl AppState {
     pub(crate) fn refresh_devices(&self) {
         self.runtime.refresh_devices();
         self.runtime.refresh_hid();
+    }
+
+    /// Toggles launching Key Companion automatically at Windows login.
+    pub(crate) fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
+        let next = !self.autostart;
+        match key_companion_win::set_autostart_enabled(next) {
+            Ok(()) => {
+                self.autostart = next;
+                self.warning = None;
+                crate::log::log_line(
+                    "INFO",
+                    &format!(
+                        "launch at Windows login {}",
+                        if next { "enabled" } else { "disabled" }
+                    ),
+                );
+            }
+            Err(error) => {
+                let message = format!("Could not update Windows startup setting: {error}");
+                crate::log::log_line("WARN", &message);
+                self.warning = Some(message);
+            }
+        }
+        cx.notify();
     }
 
     /// Returns the live state of a knob.

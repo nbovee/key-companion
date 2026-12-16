@@ -2,11 +2,13 @@
 //!
 //! Launches directly into the system tray (one live icon per assigned knob),
 //! with an optional GPUI settings window (`--open`) and 0% idle CPU: the only
-//! wakeups come from knob turns/presses and explicit UI commands.
+//! wakeups come from knob turns/presses, Windows audio notifications, and
+//! explicit UI commands.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod log;
 mod runtime;
 mod state;
 mod tray;
@@ -18,6 +20,7 @@ use std::process::ExitCode;
 use async_channel::Receiver;
 use gpui_kit::{App, AppContext as _, QuitMode};
 use key_companion_core::config::{AppConfig, default_config_path};
+use key_companion_win::{SingleInstanceOutcome, acquire_single_instance, is_autostart_enabled};
 
 use crate::runtime::{RuntimeEvent, RuntimeHandle};
 use crate::state::AppState;
@@ -29,6 +32,7 @@ use crate::window::open_main_window;
 struct Cli {
     config: Option<PathBuf>,
     open: bool,
+    allow_multiple: bool,
 }
 
 /// Result of parsing arguments.
@@ -53,12 +57,52 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
-    let (config, config_path, warning) = load_config(&cli);
+    let (config, config_path, mut warning) = load_config(&cli);
+    let log_path = log::init(&config_path);
+    if let Some(message) = &warning {
+        log::log_line("WARN", message);
+    }
+
+    let (tray_tx, tray_rx) = async_channel::unbounded::<TrayCommand>();
+
+    let _instance_guard = if cli.allow_multiple {
+        None
+    } else {
+        let activate_tx = tray_tx.clone();
+        match acquire_single_instance(move || {
+            let _ = activate_tx.try_send(TrayCommand::OpenSettings);
+        }) {
+            Ok(SingleInstanceOutcome::Primary(guard)) => Some(guard),
+            Ok(SingleInstanceOutcome::SecondarySignaled) => {
+                log::log_line(
+                    "INFO",
+                    "another instance is already running; signalled it to open settings",
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(error) => {
+                let message = format!("Could not acquire single-instance lock: {error}");
+                log::log_line("WARN", &message);
+                if warning.is_none() {
+                    warning = Some(message);
+                }
+                None
+            }
+        }
+    };
+
+    let autostart = match is_autostart_enabled() {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            log::log_line("WARN", &format!("could not read autostart state: {error}"));
+            false
+        }
+    };
+
     let (runtime, events) = runtime::spawn(config.clone(), config_path.clone(), warning.clone());
     // Keep a handle so a platform-initiated exit still joins the worker.
     let shutdown = runtime.clone();
 
-    let (tray_tx, tray_rx) = async_channel::unbounded::<TrayCommand>();
     tray::install_event_handlers(tray_tx.clone());
 
     let ctrlc_tx = tray_tx.clone();
@@ -68,7 +112,10 @@ fn main() -> ExitCode {
     }) {
         // Release builds use `windows_subsystem = "windows"`, so there may be no
         // console to attach to. Tray *Quit* remains available in that case.
-        eprintln!("warning: could not install Ctrl+C handler: {error}");
+        log::log_line(
+            "WARN",
+            &format!("could not install Ctrl+C handler: {error}"),
+        );
     }
 
     gpui_kit::application()
@@ -79,6 +126,8 @@ fn main() -> ExitCode {
                 cx,
                 config,
                 config_path,
+                log_path,
+                autostart,
                 warning,
                 runtime,
                 events,
@@ -89,6 +138,7 @@ fn main() -> ExitCode {
 
     tray::clear_event_handlers();
     shutdown.shutdown();
+    log::log_line("INFO", "key-companion-gui exited cleanly");
     ExitCode::SUCCESS
 }
 
@@ -98,6 +148,8 @@ fn setup(
     cx: &mut App,
     config: AppConfig,
     config_path: PathBuf,
+    log_path: PathBuf,
+    autostart: bool,
     warning: Option<String>,
     runtime: RuntimeHandle,
     events: Receiver<RuntimeEvent>,
@@ -106,7 +158,8 @@ fn setup(
 ) {
     gpui_kit::init(cx);
 
-    let entity = cx.new(move |_cx| AppState::new(config, config_path, runtime, warning));
+    let entity = cx
+        .new(move |_cx| AppState::new(config, config_path, log_path, autostart, runtime, warning));
 
     let event_state = entity.clone();
     cx.spawn(async move |cx| {
@@ -115,11 +168,12 @@ fn setup(
             cx.update(|cx| {
                 event_state.update(cx, |state, cx| state.handle_runtime_event(event, cx));
                 if is_loaded && event_state.read(cx).tray_manager.is_empty() {
+                    let message =
+                        "The system tray could not be created. The settings window stays open instead."
+                            .to_owned();
+                    log::log_line("WARN", &message);
                     event_state.update(cx, |state, cx| {
-                        state.warning = Some(
-                            "The system tray could not be created. The settings window stays open instead."
-                                .to_owned(),
-                        );
+                        state.warning = Some(message);
                         cx.notify();
                     });
                     open_main_window(&event_state, cx);
@@ -179,7 +233,8 @@ fn load_config(cli: &Cli) -> (AppConfig, PathBuf, Option<String>) {
     }
 }
 
-/// Parses `--config <PATH>`, `--config=<PATH>`, `--open`, and `--help`.
+/// Parses `--config <PATH>`, `--config=<PATH>`, `--open`, `--allow-multiple`,
+/// and `--help`.
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     let mut cli = Cli::default();
     let mut args = args.into_iter();
@@ -188,6 +243,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         match arg.as_str() {
             "--help" | "-h" => return Ok(Command::Help),
             "--open" => cli.open = true,
+            "--allow-multiple" => cli.allow_multiple = true,
             "--config" | "-c" => {
                 let Some(value) = args.next() else {
                     return Err("`--config` requires a path".to_owned());
@@ -209,9 +265,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
 }
 
 fn print_usage() {
-    eprintln!("Usage: key-companion-gui [--config <PATH>] [--open]");
-    eprintln!("  --config <PATH>  Use a specific config.toml");
-    eprintln!("  --open           Open the settings window on startup");
+    eprintln!("Usage: key-companion-gui [--config <PATH>] [--open] [--allow-multiple]");
+    eprintln!("  --config <PATH>   Use a specific config.toml");
+    eprintln!("  --open            Open the settings window on startup");
+    eprintln!("  --allow-multiple  Bypass the single-instance guard");
 }
 
 #[cfg(test)]
@@ -232,12 +289,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_open_and_config_in_both_forms() {
+    fn parses_open_allow_multiple_and_config_in_both_forms() {
         assert_eq!(
-            parse(&["--config", "a.toml", "--open"]).unwrap(),
+            parse(&["--config", "a.toml", "--open", "--allow-multiple"]).unwrap(),
             Command::Run(Cli {
                 config: Some(PathBuf::from("a.toml")),
                 open: true,
+                allow_multiple: true,
             })
         );
         assert_eq!(
@@ -245,6 +303,7 @@ mod tests {
             Command::Run(Cli {
                 config: Some(PathBuf::from("b.toml")),
                 open: false,
+                allow_multiple: false,
             })
         );
     }

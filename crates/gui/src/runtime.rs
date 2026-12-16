@@ -1,8 +1,10 @@
 //! Dedicated audio + input worker thread.
 //!
-//! The worker owns the two non-`Send`/blocking pieces of the application:
-//! a [`WasapiBackend`] (COM apartment) and the [`KeyboardHookSource`] (a Win32
-//! low-level hook thread). All knob events and UI commands are funnelled into a
+//! The worker owns the non-`Send`/blocking pieces of the application:
+//! a [`WasapiBackend`] (COM apartment), an [`AudioWatcher`] (event-driven
+//! `IMMNotificationClient` + `IAudioEndpointVolumeCallback` subscriptions), and
+//! the [`KeyboardHookSource`] (a Win32 low-level hook thread). All knob events,
+//! external Windows audio notifications, and UI commands are funnelled into a
 //! single blocking channel, so the worker sleeps with 0% idle CPU and the GPUI
 //! foreground only ever wakes up for a [`RuntimeEvent`] snapshot.
 //!
@@ -12,6 +14,7 @@
 
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -21,8 +24,14 @@ use key_companion_core::audio::AudioBackend;
 use key_companion_core::config::{AppConfig, InputConfig, KnobRole};
 use key_companion_core::engine::{Engine, EngineSnapshot, KnobState};
 use key_companion_core::input::{InputHandle, InputSource};
-use key_companion_core::model::{AudioDeviceInfo, Balance, HidDeviceInfo, KnobEvent, KnobId};
-use key_companion_win::{KeyboardHookSource, WasapiBackend, list_hid_devices};
+use key_companion_core::model::{
+    AudioDeviceInfo, Balance, EndpointTarget, HidDeviceInfo, KnobEvent, KnobId,
+};
+use key_companion_win::{
+    AudioChangeEvent, AudioWatcher, KeyboardHookSource, WasapiBackend, list_hid_devices,
+};
+
+use crate::log;
 
 /// Commands sent from the UI (or tray actions) to the worker thread.
 #[derive(Debug)]
@@ -42,6 +51,40 @@ enum UiCommand {
 enum WorkerMessage {
     Knob(KnobEvent),
     Command(UiCommand),
+    /// Coalesced wakeup from Windows Core Audio (`AudioWatcher`).
+    ExternalAudioSync,
+}
+
+/// Coalesces bursts of WASAPI callbacks (e.g. dragging the Windows volume
+/// slider) into a single wakeup message on the worker channel.
+#[derive(Debug, Default)]
+struct PendingAudioChanges {
+    volume_changed: AtomicBool,
+    devices_changed: AtomicBool,
+    wake_pending: AtomicBool,
+}
+
+impl PendingAudioChanges {
+    fn mark(&self, event: AudioChangeEvent) -> bool {
+        match event {
+            AudioChangeEvent::VolumeOrMuteChanged => {
+                self.volume_changed.store(true, Ordering::Release);
+            }
+            AudioChangeEvent::DevicesChanged => {
+                self.devices_changed.store(true, Ordering::Release);
+            }
+        }
+        !self.wake_pending.swap(true, Ordering::AcqRel)
+    }
+
+    fn take(&self) -> (bool, bool) {
+        // Clear `wake_pending` before reading the flags so an event arriving
+        // concurrently always schedules a follow-up wakeup.
+        self.wake_pending.store(false, Ordering::Release);
+        let devices = self.devices_changed.swap(false, Ordering::AcqRel);
+        let volume = self.volume_changed.swap(false, Ordering::AcqRel);
+        (devices, volume)
+    }
 }
 
 /// Snapshots pushed from the worker to the GPUI foreground.
@@ -55,7 +98,7 @@ pub(crate) enum RuntimeEvent {
         hid: Vec<HidDeviceInfo>,
         warning: Option<String>,
     },
-    /// Live knob state after a turn, press, or UI command.
+    /// Live knob state after a turn, press, external audio change, or UI command.
     Snapshot {
         snapshot: EngineSnapshot,
         muted: Vec<(KnobId, bool)>,
@@ -158,6 +201,7 @@ pub(crate) fn spawn(
             }
         });
 
+    let worker_self_tx = commands.clone();
     let worker = thread::Builder::new()
         .name("key-companion-runtime".to_owned())
         .spawn(move || {
@@ -167,14 +211,15 @@ pub(crate) fn spawn(
                     config_path,
                     initial_warning,
                     knob_tx,
+                    worker_self_tx,
                     events_out.clone(),
                 )
                 .run(&inbox);
             }));
             if result.is_err() {
-                let _ = events_out.send_blocking(RuntimeEvent::Warning(
-                    "The audio worker stopped after an unexpected error.".to_owned(),
-                ));
+                let message = "The audio worker stopped after an unexpected error.".to_owned();
+                log::log_line("ERROR", &message);
+                let _ = events_out.send_blocking(RuntimeEvent::Warning(message));
             }
         });
 
@@ -191,8 +236,11 @@ struct Worker {
     config: AppConfig,
     config_path: PathBuf,
     engine: Option<Engine<WasapiBackend>>,
+    watcher: Option<AudioWatcher>,
+    pending_audio: Arc<PendingAudioChanges>,
     hook: Option<Box<dyn InputHandle>>,
     knob_tx: mpsc::Sender<KnobEvent>,
+    self_tx: Sender<WorkerMessage>,
     out: Sender<RuntimeEvent>,
     snapshot: EngineSnapshot,
     muted: Vec<(KnobId, bool)>,
@@ -205,14 +253,18 @@ impl Worker {
         config_path: PathBuf,
         initial_warning: Option<String>,
         knob_tx: mpsc::Sender<KnobEvent>,
+        self_tx: Sender<WorkerMessage>,
         out: Sender<RuntimeEvent>,
     ) -> Self {
         Self {
             config,
             config_path,
             engine: None,
+            watcher: None,
+            pending_audio: Arc::new(PendingAudioChanges::default()),
             hook: None,
             knob_tx,
+            self_tx,
             out,
             snapshot: empty_snapshot(),
             muted: Vec::new(),
@@ -220,7 +272,7 @@ impl Worker {
         }
     }
 
-    /// Boots the backend, engine, and input hook, then announces the result.
+    /// Boots the backend, engine, watcher, and input hook, then announces the result.
     fn run(mut self, inbox: &Receiver<WorkerMessage>) {
         self.boot();
 
@@ -228,6 +280,10 @@ impl Worker {
             let keep_running = match message {
                 WorkerMessage::Knob(event) => {
                     self.handle_knob(event);
+                    true
+                }
+                WorkerMessage::ExternalAudioSync => {
+                    self.handle_external_audio_sync();
                     true
                 }
                 WorkerMessage::Command(UiCommand::Shutdown) => false,
@@ -244,8 +300,9 @@ impl Worker {
         if let Some(handle) = self.hook.take() {
             let _ = handle.stop();
         }
-        // Dropping `engine` releases COM, and dropping `knob_tx` closes the
-        // input channel so the bridge thread exits and can be joined.
+        // Unregister COM callbacks while the COM apartment owned by `engine`
+        // is still alive, then release COM and close the input bridge.
+        drop(self.watcher.take());
         drop(self.engine.take());
         drop(self.knob_tx);
     }
@@ -257,23 +314,30 @@ impl Worker {
                 Ok(list) => {
                     devices = list;
                     match Engine::new(self.config.clone(), backend) {
-                        Ok(engine) => self.engine = Some(engine),
+                        Ok(engine) => {
+                            self.engine = Some(engine);
+                            self.start_audio_watcher();
+                        }
                         Err(error) => {
-                            self.warning = Some(format!(
+                            let message = format!(
                                 "The audio engine could not start: {error}. \
                                  Knobs will not control audio until the configuration is fixed."
-                            ));
+                            );
+                            log::log_line("WARN", &message);
+                            self.warning = Some(message);
                         }
                     }
                 }
                 Err(error) => {
-                    self.warning = Some(format!(
-                        "Windows audio endpoints could not be listed: {error}."
-                    ));
+                    let message = format!("Windows audio endpoints could not be listed: {error}.");
+                    log::log_line("WARN", &message);
+                    self.warning = Some(message);
                 }
             },
             Err(error) => {
-                self.warning = Some(format!("Windows audio could not be initialized: {error}."));
+                let message = format!("Windows audio could not be initialized: {error}.");
+                log::log_line("WARN", &message);
+                self.warning = Some(message);
             }
         }
 
@@ -287,6 +351,58 @@ impl Worker {
             hid,
             warning: self.warning.clone(),
         });
+    }
+
+    /// Starts the event-driven WASAPI watcher for external volume/mute and
+    /// device-change notifications.
+    fn start_audio_watcher(&mut self) {
+        let pending = Arc::clone(&self.pending_audio);
+        let tx = self.self_tx.clone();
+        let on_change = Arc::new(move |event: AudioChangeEvent| {
+            if pending.mark(event) {
+                let _ = tx.try_send(WorkerMessage::ExternalAudioSync);
+            }
+        });
+
+        match AudioWatcher::new(on_change) {
+            Ok(watcher) => {
+                self.watcher = Some(watcher);
+                self.sync_watcher_targets();
+            }
+            Err(error) => {
+                log::log_line(
+                    "WARN",
+                    &format!("could not subscribe to Windows audio notifications: {error}"),
+                );
+            }
+        }
+    }
+
+    /// Updates the set of watched WASAPI endpoints to match active knobs.
+    fn sync_watcher_targets(&mut self) {
+        let Some(watcher) = self.watcher.as_mut() else {
+            return;
+        };
+        let targets = configured_targets(&self.config);
+        watcher.watch_targets(&targets);
+    }
+
+    /// Handles coalesced external volume/mute or device hotplug notifications.
+    fn handle_external_audio_sync(&mut self) {
+        let (devices_changed, volume_changed) = self.pending_audio.take();
+        if !devices_changed && !volume_changed {
+            return;
+        }
+
+        if devices_changed {
+            self.refresh_devices();
+            self.sync_watcher_targets();
+        }
+
+        if let Some(engine) = self.engine.as_mut() {
+            engine.invalidate_external_cache();
+        }
+        self.refresh();
     }
 
     /// (Re)installs the keyboard hook when the input configuration changed.
@@ -366,7 +482,14 @@ impl Worker {
             }
             UiCommand::ToggleMute { knob } => self.toggle_mute(knob),
             UiCommand::ApplyConfig(config) => self.apply_config(*config),
-            UiCommand::RefreshDevices => self.refresh_devices(),
+            UiCommand::RefreshDevices => {
+                self.refresh_devices();
+                self.sync_watcher_targets();
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.invalidate_external_cache();
+                }
+                self.refresh();
+            }
             UiCommand::RefreshHid => self.refresh_hid(),
             UiCommand::Shutdown => {}
         }
@@ -402,6 +525,8 @@ impl Worker {
 
         self.warning = None;
         self.config = config;
+        self.sync_watcher_targets();
+
         let hook_missing =
             self.hook.is_none() && matches!(&self.config.input, InputConfig::KeyboardHook { .. });
         if input_changed || hook_missing {
@@ -477,9 +602,34 @@ impl Worker {
     }
 
     fn warn(&mut self, message: String) {
+        log::log_line("WARN", &message);
         self.warning = Some(message.clone());
         let _ = self.out.send_blocking(RuntimeEvent::Warning(message));
     }
+}
+
+/// Collects every distinct endpoint target referenced by active knobs.
+fn configured_targets(config: &AppConfig) -> Vec<EndpointTarget> {
+    let mut targets = Vec::new();
+    for entry in &config.knobs {
+        match &entry.role {
+            KnobRole::Volume { target, .. } => {
+                if !targets.contains(target) {
+                    targets.push(target.clone());
+                }
+            }
+            KnobRole::DeviceMix { left, right, .. } => {
+                if !targets.contains(left) {
+                    targets.push(left.clone());
+                }
+                if !targets.contains(right) {
+                    targets.push(right.clone());
+                }
+            }
+            KnobRole::Unassigned => {}
+        }
+    }
+    targets
 }
 
 /// Computes which knobs are currently muted, for tray checkmarks.
@@ -522,10 +672,34 @@ pub(crate) fn empty_snapshot() -> EngineSnapshot {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::empty_snapshot;
+    use key_companion_core::config::AppConfig;
+    use key_companion_win::AudioChangeEvent;
+
+    use super::{PendingAudioChanges, configured_targets, empty_snapshot};
 
     #[test]
     fn empty_snapshot_has_no_knobs() {
         assert_eq!(empty_snapshot().knobs.len(), 0);
+    }
+
+    #[test]
+    fn configured_targets_deduplicates_shared_endpoints() {
+        let targets = configured_targets(&AppConfig::default());
+        // Default config uses DefaultRender (shared by Q11Left + Q11Right left),
+        // DefaultCapture (Q0), and DefaultCommunicationsRender (Q11Right right).
+        assert_eq!(targets.len(), 3);
+    }
+
+    #[test]
+    fn pending_audio_changes_coalesce_bursts_into_one_wakeup() {
+        let pending = PendingAudioChanges::default();
+        assert!(pending.mark(AudioChangeEvent::VolumeOrMuteChanged));
+        assert!(!pending.mark(AudioChangeEvent::VolumeOrMuteChanged));
+        assert!(!pending.mark(AudioChangeEvent::DevicesChanged));
+
+        assert_eq!(pending.take(), (true, true));
+        assert_eq!(pending.take(), (false, false));
+        assert!(pending.mark(AudioChangeEvent::VolumeOrMuteChanged));
+        assert_eq!(pending.take(), (false, true));
     }
 }

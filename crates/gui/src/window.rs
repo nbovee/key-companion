@@ -137,7 +137,12 @@ impl Render for MainWindow {
                         "HID & Input Devices",
                         "Select the keyboards key-companion should use.",
                     ))
-                    .child(hid_card(state, &self.state)),
+                    .child(hid_card(state, &self.state))
+                    .child(section_heading(
+                        "Startup & Diagnostics",
+                        "Windows login behavior and runtime logs.",
+                    ))
+                    .child(startup_card(state, &self.state)),
             )
             .child(footer(state))
     }
@@ -219,7 +224,8 @@ fn footer(state: &AppState) -> impl IntoElement {
         .text_xs()
         .text_color(rgb(MUTED))
         .child(format!(
-            "Config: {} · Changes save automatically",
+            "v{} · Config: {} · Changes save automatically",
+            env!("CARGO_PKG_VERSION"),
             state.config_path.display()
         ))
 }
@@ -937,6 +943,71 @@ fn hid_card(state: &AppState, entity: &Entity<AppState>) -> impl IntoElement {
                 ),
         )
         .child(devices)
+}
+
+/// Startup and diagnostics card (Launch at Windows login + log path).
+fn startup_card(state: &AppState, entity: &Entity<AppState>) -> impl IntoElement {
+    let toggle = entity.clone();
+    let enabled = state.autostart;
+    card()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgb(CARD_DEEP))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Launch at Windows login"),
+                        )
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(
+                            "Starts silently in the system tray when you sign in (HKCU\\...\\Run).",
+                        )),
+                )
+                .child(
+                    pill(
+                        "toggle-autostart",
+                        if enabled { "Enabled" } else { "Off" },
+                        enabled,
+                    )
+                    .on_click(move |_, _, cx| {
+                        toggle.update(cx, AppState::toggle_autostart);
+                    }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgb(CARD_DEEP))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Diagnostics log"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(state.log_path.display().to_string()),
+                ),
+        )
 }
 
 /// One HID device row with a selection checkbox and badges.

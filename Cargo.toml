@@ -6,7 +6,7 @@ resolver = "3"
 edition = "2024"
 version = "0.1.0"
 rust-version = "1.88"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
@@ -25,7 +25,12 @@ windows = { version = "0.62", default-features = false, features = [
     # Required for the low-level keyboard hook (`WH_KEYBOARD_LL`) input backend.
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
+    # Required for Launch-at-Login registry registration and named kernel objects.
+    "Win32_System_Registry",
+    "Win32_Security",
 ] }
+windows-core = "0.62"
+winresource = "0.1"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 toml = "0.8"
@@ -56,3 +61,8 @@ expect_used = "warn"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

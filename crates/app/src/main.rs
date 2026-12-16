@@ -20,7 +20,10 @@ use key_companion_core::input::{InputHandle, InputSource};
 use key_companion_core::model::{
     AudioDeviceInfo, DeviceDirection, EndpointTarget, HidDeviceInfo, KnobId,
 };
-use key_companion_core::{AppConfig, Result};
+use key_companion_core::tray_render::{
+    encode_ico, encode_png_rgba, render_app_icon, render_icon_preview_sheet,
+};
+use key_companion_core::{AppConfig, Error, Result};
 use key_companion_win::{KeyboardHookSource, WasapiBackend, list_hid_devices};
 
 /// Configuration and diagnostics for the key-companion knob daemon.
@@ -49,6 +52,18 @@ enum Command {
         /// Path to a TOML configuration file (defaults to the built-in config).
         #[arg(short, long)]
         config: Option<PathBuf>,
+    },
+    /// Render a PNG contact sheet of all tray icons (16px, 32px, and 4x zoomed).
+    PreviewIcons {
+        /// Output PNG path (defaults to `icon-preview.png`).
+        #[arg(short, long, default_value = "icon-preview.png")]
+        out: PathBuf,
+    },
+    /// Generate a multi-resolution Windows `.ico` file from the built-in app icon.
+    ExportAppIcon {
+        /// Output ICO path (defaults to `assets/app.ico`).
+        #[arg(short, long, default_value = "assets/app.ico")]
+        out: PathBuf,
     },
 }
 
@@ -89,8 +104,42 @@ fn run(command: Command) -> Result<()> {
         Command::Run { config } => {
             run_daemon(config)?;
         }
+        Command::PreviewIcons { out } => {
+            let (width, height, rgba) = render_icon_preview_sheet();
+            let png = encode_png_rgba(width, height, &rgba);
+            write_artifact(&out, &png)?;
+            println!(
+                "Wrote icon preview contact sheet ({width}x{height}) to `{}`",
+                out.display()
+            );
+        }
+        Command::ExportAppIcon { out } => {
+            let frames = [16_u32, 32, 48, 256]
+                .into_iter()
+                .map(|size| (size, render_app_icon(size)))
+                .collect::<Vec<_>>();
+            let ico = encode_ico(&frames);
+            write_artifact(&out, &ico)?;
+            println!("Wrote multi-resolution app icon to `{}`", out.display());
+        }
     }
     Ok(())
+}
+
+/// Writes binary output, creating any missing parent directories first.
+fn write_artifact(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|source| Error::ConfigIo {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    std::fs::write(path, bytes).map_err(|source| Error::ConfigIo {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Runs the knob daemon until `Ctrl+C` (or the input channel closes).
@@ -414,6 +463,26 @@ mod tests {
     fn parses_list_hid() {
         let cli = Cli::try_parse_from(["key-companion", "list-hid"]).unwrap();
         assert!(matches!(cli.command, Command::ListHid));
+    }
+
+    #[test]
+    fn parses_preview_icons_and_export_app_icon() {
+        let preview = Cli::try_parse_from(["key-companion", "preview-icons"]).unwrap();
+        match preview.command {
+            Command::PreviewIcons { out } => {
+                assert_eq!(out, std::path::PathBuf::from("icon-preview.png"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let ico =
+            Cli::try_parse_from(["key-companion", "export-app-icon", "-o", "custom.ico"]).unwrap();
+        match ico.command {
+            Command::ExportAppIcon { out } => {
+                assert_eq!(out, std::path::PathBuf::from("custom.ico"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     fn hid_device(

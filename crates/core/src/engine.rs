@@ -839,6 +839,16 @@ impl<A: AudioBackend> Engine<A> {
         }
     }
 
+    /// Clears cached linked-master levels after an external audio or device
+    /// change so the next snapshot or knob event reads the live Windows level.
+    pub fn invalidate_external_cache(&mut self) {
+        for entry in &mut self.knobs {
+            if let KnobEntry::Volume { cached_volume, .. } = entry {
+                *cached_volume = None;
+            }
+        }
+    }
+
     /// Borrows the underlying audio backend.
     #[must_use]
     pub fn backend(&self) -> &A {
@@ -2200,5 +2210,27 @@ mod tests {
             snapshot_knob(&snapshot, KnobId::Q0),
             KnobState::Volume { .. }
         ));
+    }
+
+    #[test]
+    fn invalidate_external_cache_resyncs_linked_master_from_backend() {
+        let backend = MockAudioBackend::new();
+        backend.set_initial_volume(&EndpointTarget::DefaultRender, Volume::clamped(0.5));
+        let mut engine = Engine::new(AppConfig::default(), backend).unwrap();
+
+        engine
+            .set_knob_volume(KnobId::Q11Left, Volume::clamped(0.7))
+            .unwrap();
+        // Simulate an external Windows volume change or default-device swap.
+        engine
+            .backend()
+            .set_volume(&EndpointTarget::DefaultRender, Volume::clamped(0.35))
+            .unwrap();
+
+        engine.invalidate_external_cache();
+
+        let snapshot = engine.snapshot().unwrap();
+        let (volume, _) = expect_volume(snapshot_knob(&snapshot, KnobId::Q11Left));
+        assert_close(volume.as_f32(), 0.35);
     }
 }
