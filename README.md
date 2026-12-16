@@ -71,7 +71,3 @@ If something goes wrong, runtime warnings and startup notes are logged to:
 ## Building from source
 
 If you want to build the installer yourself, tweak the tray icons, or work on the code, see [DEVELOPMENT.md](DEVELOPMENT.md).
-
-## License
-
-Key Companion is licensed under the GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`).
