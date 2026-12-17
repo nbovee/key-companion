@@ -12,11 +12,8 @@
 
 use hidapi::HidApi;
 use key_companion_core::error::{Error, Result};
+use key_companion_core::hid_protocol::{RAW_HID_USAGE, RAW_HID_USAGE_PAGE};
 use key_companion_core::model::HidDeviceInfo;
-
-/// The HID usage page and usage that QMK's Raw HID endpoint exposes.
-const QMK_RAW_HID_USAGE_PAGE: u16 = 0xFF60;
-const QMK_RAW_HID_USAGE: u16 = 0x61;
 
 /// Keychron's USB vendor id.
 const KEYCHRON_VENDOR_ID: u16 = 0x3434;
@@ -44,7 +41,7 @@ pub(crate) struct HidInterface {
 impl HidInterface {
     /// Whether this interface is QMK Raw HID.
     const fn is_raw_hid(&self) -> bool {
-        self.usage_page == QMK_RAW_HID_USAGE_PAGE && self.usage == QMK_RAW_HID_USAGE
+        self.usage_page == RAW_HID_USAGE_PAGE && self.usage == RAW_HID_USAGE
     }
 }
 

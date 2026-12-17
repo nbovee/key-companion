@@ -170,8 +170,7 @@ impl KeyboardHookSource {
                 keymap: KeymapTable::from_keymaps(*q11_left, *q11_right, *q0)?,
             }),
             InputConfig::RawHid => Err(Error::InputBackend(
-                "the keyboard hook backend requires the `keyboard_hook` input backend; \
-                 `raw_hid` is not supported yet"
+                "the keyboard hook backend requires the `keyboard_hook` input configuration"
                     .to_owned(),
             )),
         }

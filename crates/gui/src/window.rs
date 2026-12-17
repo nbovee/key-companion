@@ -18,11 +18,12 @@ use gpui_kit::{
 use key_companion_core::config::{FunctionKey, InputConfig, KnobRole, MixCeiling};
 use key_companion_core::engine::KnobState;
 use key_companion_core::model::{EndpointTarget, HidDeviceInfo, KnobId, Volume};
+use key_companion_win::matching_raw_hid_device_count;
 
 use crate::state::{
-    AppState, KeySlot, MixSide, PickerKey, RoleChoice, STEP_CHOICES, all_function_keys,
-    device_options, is_hid_selected, is_knob_active, key_for, knob_config, linked_master,
-    role_choice, step_label, target_label,
+    AppState, InputBackendChoice, KeySlot, MixSide, PickerKey, RoleChoice, STEP_CHOICES,
+    all_function_keys, device_options, is_hid_selected, is_knob_active, key_for, knob_config,
+    linked_master, role_choice, step_label, target_label,
 };
 
 const BG: u32 = 0x14161c;
@@ -885,10 +886,39 @@ fn key_picker(
     container
 }
 
-/// HID devices plus input-backend status.
+/// HID devices plus toggleable input-backend selector.
 fn hid_card(state: &AppState, entity: &Entity<AppState>) -> impl IntoElement {
     let keyboard_hook_active = matches!(state.config.input, InputConfig::KeyboardHook { .. });
+    let raw_hid_active = matches!(state.config.input, InputConfig::RawHid);
+    let raw_hid_matches =
+        matching_raw_hid_device_count(&state.config.selected_hid_devices, &state.hid_devices);
+    let select_hook = entity.clone();
+    let select_raw_hid = entity.clone();
     let refresh = entity.clone();
+
+    let raw_hid_badge = if raw_hid_active {
+        if raw_hid_matches > 0 {
+            let suffix = if raw_hid_matches == 1 { "" } else { "s" };
+            (format!("Active · {raw_hid_matches} device{suffix}"), GREEN)
+        } else {
+            ("Waiting for device".to_owned(), AMBER)
+        }
+    } else if raw_hid_matches > 0 {
+        let suffix = if raw_hid_matches == 1 { "" } else { "s" };
+        (format!("Ready · {raw_hid_matches} device{suffix}"), MUTED)
+    } else {
+        ("Inactive".to_owned(), MUTED)
+    };
+
+    let device_hint = if raw_hid_active {
+        if state.config.selected_hid_devices.is_empty() {
+            "Listening on every connected QMK Raw HID device. Check devices below to filter."
+        } else {
+            "Filtering QMK Raw HID input to the checked devices below."
+        }
+    } else {
+        "Check QMK Raw HID keyboards below to filter when using the QMK Raw HID backend."
+    };
 
     let mut devices = div().flex().flex_col().gap_2();
     if state.hid_devices.is_empty() {
@@ -915,27 +945,52 @@ fn hid_card(state: &AppState, entity: &Entity<AppState>) -> impl IntoElement {
                 .flex_col()
                 .gap_2()
                 .child(field_label("Input backend"))
-                .child(backend_row(
-                    "Keyboard Hook F13–F24",
-                    if keyboard_hook_active {
-                        ("Active", GREEN)
-                    } else {
-                        ("Inactive", MUTED)
-                    },
-                    "Swallows the bound F13–F24 keys system-wide.",
-                ))
-                .child(backend_row(
-                    "QMK Raw HID",
-                    ("Phase 2", AMBER),
-                    "Direct 32-byte Raw HID packets (0xFF60 / 0x61) are not wired up yet.",
-                )),
+                .child(
+                    backend_row(
+                        "backend-keyboard-hook",
+                        "Keyboard Hook F13–F24",
+                        keyboard_hook_active,
+                        if keyboard_hook_active {
+                            ("Active".to_owned(), GREEN)
+                        } else {
+                            ("Inactive".to_owned(), MUTED)
+                        },
+                        "Swallows the bound F13–F24 keys system-wide. Works with stock VIA firmware.",
+                    )
+                    .on_click(move |_, _, cx| {
+                        select_hook.update(cx, |state, cx| {
+                            state.set_input_backend(InputBackendChoice::KeyboardHook, cx);
+                        });
+                    }),
+                )
+                .child(
+                    backend_row(
+                        "backend-raw-hid",
+                        "QMK Raw HID",
+                        raw_hid_active,
+                        raw_hid_badge,
+                        "Direct 32-byte Raw HID packets (0xFF60:0x61). Bypasses fullscreen games and keyboard hooks.",
+                    )
+                    .on_click(move |_, _, cx| {
+                        select_raw_hid.update(cx, |state, cx| {
+                            state.set_input_backend(InputBackendChoice::RawHid, cx);
+                        });
+                    }),
+                ),
         )
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(field_label("Connected devices"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(field_label("Connected devices"))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(device_hint)),
+                )
                 .child(
                     action_button("hid-refresh", "Refresh", false).on_click(move |_, _, cx| {
                         refresh.update(cx, |state, _| state.refresh_devices());
@@ -1092,9 +1147,16 @@ fn hid_row(state: &AppState, device: &HidDeviceInfo) -> Stateful<Div> {
         )
 }
 
-/// One input-backend status line.
-fn backend_row(name: &str, badge_text: (&str, u32), detail: &str) -> impl IntoElement {
+/// One clickable input-backend option row.
+fn backend_row(
+    id: &str,
+    name: &str,
+    selected: bool,
+    badge_text: (String, u32),
+    detail: &str,
+) -> Stateful<Div> {
     div()
+        .id(id.to_owned())
         .flex()
         .items_center()
         .justify_between()
@@ -1102,7 +1164,15 @@ fn backend_row(name: &str, badge_text: (&str, u32), detail: &str) -> impl IntoEl
         .px_3()
         .py_2()
         .rounded_md()
-        .bg(rgb(CARD_DEEP))
+        .bg(if selected {
+            rgb(ACCENT_DIM)
+        } else {
+            rgb(CARD_DEEP)
+        })
+        .border_1()
+        .border_color(if selected { rgb(0x1d6a82) } else { rgb(BORDER) })
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(ROW_HOVER)))
         .child(
             div()
                 .flex()

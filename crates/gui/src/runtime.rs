@@ -23,12 +23,12 @@ use async_channel::{Receiver, Sender};
 use key_companion_core::audio::AudioBackend;
 use key_companion_core::config::{AppConfig, InputConfig, KnobRole};
 use key_companion_core::engine::{Engine, EngineSnapshot, KnobState};
-use key_companion_core::input::{InputHandle, InputSource};
+use key_companion_core::input::InputHandle;
 use key_companion_core::model::{
     AudioDeviceInfo, Balance, EndpointTarget, HidDeviceInfo, KnobEvent, KnobId,
 };
 use key_companion_win::{
-    AudioChangeEvent, AudioWatcher, KeyboardHookSource, WasapiBackend, list_hid_devices,
+    AudioChangeEvent, AudioWatcher, WasapiBackend, create_input_source, list_hid_devices,
 };
 
 use crate::log;
@@ -238,7 +238,7 @@ struct Worker {
     engine: Option<Engine<WasapiBackend>>,
     watcher: Option<AudioWatcher>,
     pending_audio: Arc<PendingAudioChanges>,
-    hook: Option<Box<dyn InputHandle>>,
+    input: Option<Box<dyn InputHandle>>,
     knob_tx: mpsc::Sender<KnobEvent>,
     self_tx: Sender<WorkerMessage>,
     out: Sender<RuntimeEvent>,
@@ -262,7 +262,7 @@ impl Worker {
             engine: None,
             watcher: None,
             pending_audio: Arc::new(PendingAudioChanges::default()),
-            hook: None,
+            input: None,
             knob_tx,
             self_tx,
             out,
@@ -297,7 +297,7 @@ impl Worker {
             }
         }
 
-        if let Some(handle) = self.hook.take() {
+        if let Some(handle) = self.input.take() {
             let _ = handle.stop();
         }
         // Unregister COM callbacks while the COM apartment owned by `engine`
@@ -405,30 +405,32 @@ impl Worker {
         self.refresh();
     }
 
-    /// (Re)installs the keyboard hook when the input configuration changed.
+    /// (Re)starts the active input backend (`KeyboardHook` or `RawHid`).
     fn start_input(&mut self) {
-        if let Some(handle) = self.hook.take() {
+        if let Some(handle) = self.input.take() {
             let _ = handle.stop();
         }
 
-        if matches!(self.config.input, InputConfig::RawHid) {
-            return;
-        }
-
-        let source = match KeyboardHookSource::from_input_config(&self.config.input) {
+        let source = match create_input_source(&self.config) {
             Ok(source) => source,
             Err(error) => {
                 self.warn(format!(
-                    "The keyboard hook could not be configured: {error}"
+                    "The input backend could not be configured: {error}"
                 ));
                 return;
             }
         };
 
-        match (Box::new(source) as Box<dyn InputSource>).start(self.knob_tx.clone()) {
-            Ok(handle) => self.hook = Some(handle),
+        let backend_name = source.name();
+        match source.start(self.knob_tx.clone()) {
+            Ok(handle) => {
+                log::log_line("INFO", &format!("input backend started: {backend_name}"));
+                self.input = Some(handle);
+            }
             Err(error) => {
-                self.warn(format!("The keyboard hook could not start: {error}"));
+                self.warn(format!(
+                    "The `{backend_name}` input backend could not start: {error}"
+                ));
             }
         }
     }
@@ -511,7 +513,9 @@ impl Worker {
             return;
         }
 
-        let input_changed = config.input != self.config.input;
+        let input_changed = config.input != self.config.input
+            || (matches!(&config.input, InputConfig::RawHid)
+                && config.selected_hid_devices != self.config.selected_hid_devices);
         let applied = match self.engine.as_mut() {
             Some(engine) => match engine.apply_config(config.clone()) {
                 Ok(snapshot) => snapshot,
@@ -527,9 +531,7 @@ impl Worker {
         self.config = config;
         self.sync_watcher_targets();
 
-        let hook_missing =
-            self.hook.is_none() && matches!(&self.config.input, InputConfig::KeyboardHook { .. });
-        if input_changed || hook_missing {
+        if input_changed || self.input.is_none() {
             self.start_input();
         }
 

@@ -32,9 +32,13 @@ If you prefer an independent mix, you can switch the ceiling to a fixed percenta
 
 Key Companion listens for Windows audio notifications. If Windows or another app changes volume, toggles mute, or switches your default headset, the tray icons and settings window update on their own. When nothing is happening, the app sleeps at 0% CPU.
 
-## Keyboard setup (VIA / Keychron Launcher)
+## Keyboard setup
 
-No custom firmware is required. Map your encoders in VIA or Keychron Launcher to `F13`–`F21` (with no modifiers). Key Companion intercepts those keys globally so they will not interfere with other apps.
+Key Companion supports two toggleable input backends (switchable anytime inside the settings window under **Input backend**, or via `config.toml`):
+
+### Option 1: Keyboard Hook (`F13`–`F24`, stock VIA / Keychron Launcher)
+
+No custom firmware is required. Map your encoders in VIA or Keychron Launcher to `F13`–`F21` (with no modifiers). Key Companion intercepts those keys globally so they will not interfere with desktop apps.
 
 | Encoder | Counter-clockwise | Clockwise | Press |
 | :--- | :--- | :--- | :--- |
@@ -43,6 +47,12 @@ No custom firmware is required. Map your encoders in VIA or Keychron Launcher to
 | **Q0** | `F19` | `F20` | `F21` |
 
 You can reassign any binding (`F13`–`F24`), change knob roles, pick specific playback or recording devices, or adjust step sizes inside the settings window.
+
+### Option 2: QMK Raw HID (`0xFF60:0x61`, bypasses fullscreen games)
+
+Some fullscreen games (elevated under UIPI, using `DirectInput` exclusive mode, or running kernel anti-cheat) block or swallow Windows keyboard hooks. Switching **Input backend** to **QMK Raw HID** reads 32-byte Raw HID reports directly from QMK firmware so encoders emit no keyboard keys at all.
+
+See [docs/qmk-raw-hid.md](docs/qmk-raw-hid.md) for the exact packet format, custom keycode table, and `key-companion monitor-hid` test command.
 
 ## Installing
 

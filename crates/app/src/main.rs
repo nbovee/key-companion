@@ -16,15 +16,17 @@ use clap::{Parser, Subcommand};
 use key_companion_core::audio::AudioBackend;
 use key_companion_core::config::{InputConfig, KnobRole, MixCeiling};
 use key_companion_core::engine::{Engine, KnobState};
-use key_companion_core::input::{InputHandle, InputSource};
+use key_companion_core::input::InputHandle;
 use key_companion_core::model::{
-    AudioDeviceInfo, DeviceDirection, EndpointTarget, HidDeviceInfo, KnobId,
+    AudioDeviceInfo, DeviceDirection, EndpointTarget, HidDeviceInfo, KnobAction, KnobEvent, KnobId,
 };
 use key_companion_core::tray_render::{
     encode_ico, encode_png_rgba, render_app_icon, render_icon_preview_sheet,
 };
 use key_companion_core::{AppConfig, Error, Result};
-use key_companion_win::{KeyboardHookSource, WasapiBackend, list_hid_devices};
+use key_companion_win::{
+    RawHidPacket, WasapiBackend, create_input_source, list_hid_devices, start_raw_hid_monitor,
+};
 
 /// Configuration and diagnostics for the key-companion knob daemon.
 #[derive(Debug, Parser)]
@@ -47,6 +49,12 @@ enum Command {
     ListDevices,
     /// List connected USB HID devices and flag QMK Raw HID support.
     ListHid,
+    /// Monitor live QMK Raw HID (`0xFF60:0x61`) packets for firmware diagnostics.
+    MonitorHid {
+        /// Optional config file whose `selected_hid_devices` filter should be applied.
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
     /// Run the knob daemon against real Windows audio.
     Run {
         /// Path to a TOML configuration file (defaults to the built-in config).
@@ -100,6 +108,9 @@ fn run(command: Command) -> Result<()> {
         Command::ListHid => {
             let devices = list_hid_devices()?;
             print!("{}", format_hid_list(&devices));
+        }
+        Command::MonitorHid { config } => {
+            run_hid_monitor(config)?;
         }
         Command::Run { config } => {
             run_daemon(config)?;
@@ -155,9 +166,9 @@ fn run_daemon(config_path: Option<PathBuf>) -> Result<()> {
     let backend = WasapiBackend::new()?;
     let mut engine = Engine::new(config.clone(), backend)?;
 
-    let input_source = KeyboardHookSource::from_input_config(&config.input)?;
+    let input_source = create_input_source(&config)?;
     let (sender, receiver) = mpsc::channel();
-    let handle: Box<dyn InputHandle> = Box::new(input_source).start(sender)?;
+    let handle: Box<dyn InputHandle> = input_source.start(sender)?;
 
     // Shared so the signal handler and the normal exit path both stop it exactly
     // once, whichever runs first.
@@ -200,6 +211,90 @@ fn run_daemon(config_path: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// Prints incoming QMK Raw HID packets live until `Ctrl+C`.
+fn run_hid_monitor(config_path: Option<PathBuf>) -> Result<()> {
+    let selected_devices = match config_path {
+        Some(path) => AppConfig::load_from_path(&path)?.selected_hid_devices,
+        None => Vec::new(),
+    };
+
+    let (sender, receiver) = mpsc::channel();
+    let handle = start_raw_hid_monitor(selected_devices.clone(), sender)?;
+    let handle_slot = Arc::new(Mutex::new(Some(handle)));
+    {
+        let handle_slot = Arc::clone(&handle_slot);
+        ctrlc::set_handler(move || {
+            let Ok(mut slot) = handle_slot.lock() else {
+                return;
+            };
+            if let Some(mut handle) = slot.take() {
+                handle.shutdown();
+            }
+        })
+        .map_err(|error| {
+            Error::InputBackend(format!("failed to install the Ctrl+C handler: {error}"))
+        })?;
+    }
+
+    println!("key-companion: monitoring QMK Raw HID (0xFF60:0x61)");
+    if selected_devices.is_empty() {
+        println!("  filter: all connected QMK Raw HID devices");
+    } else {
+        let list = selected_devices
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("  filter: {list}");
+    }
+    println!("Turn or press a knob... Press Ctrl+C to stop.");
+
+    for packet in receiver {
+        println!("{}", format_raw_hid_packet(&packet));
+    }
+
+    if let Ok(mut slot) = handle_slot.lock()
+        && let Some(mut handle) = slot.take()
+    {
+        handle.shutdown();
+    }
+
+    println!("Stopped.");
+    Ok(())
+}
+
+/// Formats one Raw HID packet for `monitor-hid` output.
+fn format_raw_hid_packet(packet: &RawHidPacket) -> String {
+    let product = if packet.product.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", packet.product)
+    };
+    let decoded = match packet.event {
+        Some(KnobEvent {
+            knob,
+            action: KnobAction::Turn(delta),
+        }) => format!("{knob} turn {delta:+}"),
+        Some(KnobEvent {
+            knob,
+            action: KnobAction::Press,
+        }) => format!("{knob} press"),
+        None => "ignored (non-Key-Companion packet)".to_owned(),
+    };
+    let preview_len = packet.bytes.len().min(12);
+    let mut hex = String::new();
+    for (index, byte) in packet.bytes[..preview_len].iter().enumerate() {
+        if index > 0 {
+            hex.push(' ');
+        }
+        let _ = write!(hex, "{byte:02X}");
+    }
+    if packet.bytes.len() > preview_len {
+        hex.push_str(" ...");
+    }
+    format!("[{}{product}] {decoded} | {hex}", packet.device)
+}
+
 /// Prints a concise summary of the configuration and the bindings in effect.
 fn print_startup_summary(config: &AppConfig, source: &str) {
     println!("key-companion: starting");
@@ -221,7 +316,19 @@ fn print_startup_summary(config: &AppConfig, source: &str) {
                 );
             }
         }
-        InputConfig::RawHid => println!("  input: raw_hid (not supported yet)"),
+        InputConfig::RawHid => {
+            if config.selected_hid_devices.is_empty() {
+                println!("  input: raw_hid (0xFF60:0x61, all QMK Raw HID devices)");
+            } else {
+                let ids = config
+                    .selected_hid_devices
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("  input: raw_hid (0xFF60:0x61, devices: {ids})");
+            }
+        }
     }
     for knob in KnobId::ALL {
         if let Some(entry) = config.knobs.iter().find(|entry| entry.id == knob) {
@@ -407,12 +514,14 @@ mod tests {
     use key_companion_core::config::{KnobRole, MixCeiling};
     use key_companion_core::engine::KnobState;
     use key_companion_core::model::{
-        AudioDeviceInfo, DeviceDirection, DeviceId, EndpointTarget, HidDeviceInfo, KnobId, Volume,
+        AudioDeviceInfo, DeviceDirection, DeviceId, EndpointTarget, HidDeviceId, HidDeviceInfo,
+        KnobAction, KnobEvent, KnobId, Volume,
     };
+    use key_companion_win::RawHidPacket;
 
     use super::{
         Cli, Command, describe_role, device_role_tag, format_device_list, format_hid_list,
-        format_knob_state,
+        format_knob_state, format_raw_hid_packet,
     };
 
     fn device(
@@ -463,6 +572,55 @@ mod tests {
     fn parses_list_hid() {
         let cli = Cli::try_parse_from(["key-companion", "list-hid"]).unwrap();
         assert!(matches!(cli.command, Command::ListHid));
+    }
+
+    #[test]
+    fn parses_monitor_hid_with_optional_config() {
+        let bare = Cli::try_parse_from(["key-companion", "monitor-hid"]).unwrap();
+        assert!(matches!(bare.command, Command::MonitorHid { config: None }));
+
+        let with_cfg =
+            Cli::try_parse_from(["key-companion", "monitor-hid", "-c", "config.toml"]).unwrap();
+        match with_cfg.command {
+            Command::MonitorHid { config } => {
+                assert_eq!(config, Some(std::path::PathBuf::from("config.toml")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn formats_decoded_and_ignored_raw_hid_packets() {
+        let decoded = RawHidPacket {
+            device: HidDeviceId {
+                vendor_id: 0x3434,
+                product_id: 0x01E0,
+            },
+            product: "Keychron Q11".to_owned(),
+            bytes: vec![0x4B, 0x43, 0x01, 0x01, 0x01, 0x02, 0x01, 0x00],
+            event: Some(KnobEvent {
+                knob: KnobId::Q11Left,
+                action: KnobAction::Turn(1),
+            }),
+        };
+        let line = format_raw_hid_packet(&decoded);
+        assert!(line.contains("[3434:01E0 (Keychron Q11)]"), "{line}");
+        assert!(line.contains("Q11 Left turn +1"), "{line}");
+        assert!(line.contains("4B 43 01 01 01 02 01 00"), "{line}");
+
+        let ignored = RawHidPacket {
+            device: HidDeviceId {
+                vendor_id: 0x3434,
+                product_id: 0x0131,
+            },
+            product: String::new(),
+            bytes: vec![0x01; 32],
+            event: None,
+        };
+        let line = format_raw_hid_packet(&ignored);
+        assert!(line.contains("[3434:0131]"), "{line}");
+        assert!(line.contains("ignored"), "{line}");
+        assert!(line.ends_with(" ..."), "{line}");
     }
 
     #[test]

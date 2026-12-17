@@ -87,8 +87,33 @@ pub enum InputConfig {
         /// Keymap for the Q0 encoder.
         q0: EncoderKeymap,
     },
-    /// Phase 2 placeholder: QMK Raw HID packets, not implemented yet.
+    /// Phase 2: direct 32-byte QMK Raw HID packets (`Usage Page 0xFF60`,
+    /// `Usage 0x61`), bypassing Windows keyboard hooks and fullscreen games.
     RawHid,
+}
+
+impl InputConfig {
+    /// Returns the default `F13`–`F21` keyboard-hook configuration.
+    #[must_use]
+    pub const fn default_keyboard_hook() -> Self {
+        Self::KeyboardHook {
+            q11_left: EncoderKeymap {
+                ccw: FunctionKey::F13,
+                cw: FunctionKey::F14,
+                press: FunctionKey::F15,
+            },
+            q11_right: EncoderKeymap {
+                ccw: FunctionKey::F16,
+                cw: FunctionKey::F17,
+                press: FunctionKey::F18,
+            },
+            q0: EncoderKeymap {
+                ccw: FunctionKey::F19,
+                cw: FunctionKey::F20,
+                press: FunctionKey::F21,
+            },
+        }
+    }
 }
 
 /// Ceiling volume for a [`KnobRole::DeviceMix`].
@@ -192,23 +217,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            input: InputConfig::KeyboardHook {
-                q11_left: EncoderKeymap {
-                    ccw: FunctionKey::F13,
-                    cw: FunctionKey::F14,
-                    press: FunctionKey::F15,
-                },
-                q11_right: EncoderKeymap {
-                    ccw: FunctionKey::F16,
-                    cw: FunctionKey::F17,
-                    press: FunctionKey::F18,
-                },
-                q0: EncoderKeymap {
-                    ccw: FunctionKey::F19,
-                    cw: FunctionKey::F20,
-                    press: FunctionKey::F21,
-                },
-            },
+            input: InputConfig::default_keyboard_hook(),
             knobs: vec![
                 KnobConfig {
                     id: KnobId::Q11Left,
