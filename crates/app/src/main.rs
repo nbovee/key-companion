@@ -25,7 +25,8 @@ use key_companion_core::tray_render::{
 };
 use key_companion_core::{AppConfig, Error, Result};
 use key_companion_win::{
-    RawHidPacket, WasapiBackend, create_input_source, list_hid_devices, start_raw_hid_monitor,
+    RawHidPacket, RawHidStatus, WasapiBackend, create_input_source_with_hid_status,
+    list_hid_devices, start_raw_hid_monitor,
 };
 
 /// Configuration and diagnostics for the key-companion knob daemon.
@@ -166,7 +167,12 @@ fn run_daemon(config_path: Option<PathBuf>) -> Result<()> {
     let backend = WasapiBackend::new()?;
     let mut engine = Engine::new(config.clone(), backend)?;
 
-    let input_source = create_input_source(&config)?;
+    let hid_status_cb = Arc::new(|status: RawHidStatus| {
+        for line in format_raw_hid_status(&status) {
+            eprintln!("raw-hid: {line}");
+        }
+    });
+    let input_source = create_input_source_with_hid_status(&config, Some(hid_status_cb))?;
     let (sender, receiver) = mpsc::channel();
     let handle: Box<dyn InputHandle> = input_source.start(sender)?;
 
@@ -218,8 +224,25 @@ fn run_hid_monitor(config_path: Option<PathBuf>) -> Result<()> {
         None => Vec::new(),
     };
 
+    println!("key-companion: monitoring QMK Raw HID (0xFF60:0x61)");
+    if selected_devices.is_empty() {
+        println!("  filter: all connected QMK Raw HID devices");
+    } else {
+        let list = selected_devices
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("  filter: {list}");
+    }
+
+    let status_cb = Arc::new(|status: RawHidStatus| {
+        for line in format_raw_hid_status(&status) {
+            println!("  {line}");
+        }
+    });
     let (sender, receiver) = mpsc::channel();
-    let handle = start_raw_hid_monitor(selected_devices.clone(), sender)?;
+    let handle = start_raw_hid_monitor(selected_devices, sender, Some(status_cb))?;
     let handle_slot = Arc::new(Mutex::new(Some(handle)));
     {
         let handle_slot = Arc::clone(&handle_slot);
@@ -236,17 +259,6 @@ fn run_hid_monitor(config_path: Option<PathBuf>) -> Result<()> {
         })?;
     }
 
-    println!("key-companion: monitoring QMK Raw HID (0xFF60:0x61)");
-    if selected_devices.is_empty() {
-        println!("  filter: all connected QMK Raw HID devices");
-    } else {
-        let list = selected_devices
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        println!("  filter: {list}");
-    }
     println!("Turn or press a knob... Press Ctrl+C to stop.");
 
     for packet in receiver {
@@ -261,6 +273,32 @@ fn run_hid_monitor(config_path: Option<PathBuf>) -> Result<()> {
 
     println!("Stopped.");
     Ok(())
+}
+
+/// Formats live Raw HID connection status and any open errors for CLI output.
+fn format_raw_hid_status(status: &RawHidStatus) -> Vec<String> {
+    let mut lines = Vec::new();
+    if status.open_devices.is_empty() {
+        lines.push("opened: (none — waiting for a QMK Raw HID device)".to_owned());
+    } else {
+        let devices = status
+            .open_devices
+            .iter()
+            .map(|device| {
+                if device.product.is_empty() {
+                    device.id.to_string()
+                } else {
+                    format!("{} ({})", device.id, device.product)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("opened: {devices}"));
+    }
+    for error in &status.errors {
+        lines.push(format!("warning: {error}"));
+    }
+    lines
 }
 
 /// Formats one Raw HID packet for `monitor-hid` output.

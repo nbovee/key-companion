@@ -8,6 +8,7 @@
 
 pub mod autostart;
 pub mod hid;
+mod hid_hotplug;
 pub mod hook;
 pub mod raw_hid;
 pub mod single_instance;
@@ -21,19 +22,33 @@ pub use autostart::{is_autostart_enabled, set_autostart_enabled};
 pub use hid::list_hid_devices;
 pub use hook::KeyboardHookSource;
 pub use raw_hid::{
-    RawHidHandle, RawHidPacket, RawHidSource, matching_raw_hid_device_count, start_raw_hid_monitor,
+    RawHidHandle, RawHidOpenDevice, RawHidPacket, RawHidSource, RawHidStatus, RawHidStatusCallback,
+    matching_raw_hid_device_count, start_raw_hid_monitor,
 };
 pub use single_instance::{SingleInstanceGuard, SingleInstanceOutcome, acquire_single_instance};
 pub use wasapi::{AudioChangeEvent, AudioWatcher, WasapiBackend};
 
 /// Constructs the configured [`InputSource`] backend (`KeyboardHook` or `RawHid`).
 pub fn create_input_source(config: &AppConfig) -> Result<Box<dyn InputSource>> {
+    create_input_source_with_hid_status(config, None)
+}
+
+/// Constructs the configured [`InputSource`] backend, attaching an optional
+/// live status callback when `RawHid` is selected.
+pub fn create_input_source_with_hid_status(
+    config: &AppConfig,
+    on_hid_status: Option<RawHidStatusCallback>,
+) -> Result<Box<dyn InputSource>> {
     match &config.input {
         InputConfig::KeyboardHook { .. } => Ok(Box::new(KeyboardHookSource::from_input_config(
             &config.input,
         )?)),
-        InputConfig::RawHid => Ok(Box::new(RawHidSource::new(
-            config.selected_hid_devices.clone(),
-        ))),
+        InputConfig::RawHid => {
+            let mut source = RawHidSource::new(config.selected_hid_devices.clone());
+            if let Some(callback) = on_hid_status {
+                source = source.with_status_callback(callback);
+            }
+            Ok(Box::new(source))
+        }
     }
 }

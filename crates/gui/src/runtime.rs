@@ -23,12 +23,13 @@ use async_channel::{Receiver, Sender};
 use key_companion_core::audio::AudioBackend;
 use key_companion_core::config::{AppConfig, InputConfig, KnobRole};
 use key_companion_core::engine::{Engine, EngineSnapshot, KnobState};
-use key_companion_core::input::InputHandle;
+use key_companion_core::input::{InputHandle, InputSource};
 use key_companion_core::model::{
     AudioDeviceInfo, Balance, EndpointTarget, HidDeviceInfo, KnobEvent, KnobId,
 };
 use key_companion_win::{
-    AudioChangeEvent, AudioWatcher, WasapiBackend, create_input_source, list_hid_devices,
+    AudioChangeEvent, AudioWatcher, KeyboardHookSource, RawHidHandle, RawHidSource, RawHidStatus,
+    WasapiBackend, list_hid_devices,
 };
 
 use crate::log;
@@ -53,6 +54,8 @@ enum WorkerMessage {
     Command(UiCommand),
     /// Coalesced wakeup from Windows Core Audio (`AudioWatcher`).
     ExternalAudioSync,
+    /// Live open-device / error update from `RawHidSource`.
+    RawHidStatus(RawHidStatus),
 }
 
 /// Coalesces bursts of WASAPI callbacks (e.g. dragging the Windows volume
@@ -107,6 +110,8 @@ pub(crate) enum RuntimeEvent {
     Devices(Vec<AudioDeviceInfo>),
     /// Refreshed HID devices.
     Hid(Vec<HidDeviceInfo>),
+    /// Live open-device and error status from the QMK Raw HID backend.
+    RawHidStatus(RawHidStatus),
     /// A validated configuration was applied (and saved when possible).
     Config {
         config: AppConfig,
@@ -231,6 +236,23 @@ pub(crate) fn spawn(
     (handle, events_in)
 }
 
+/// Active input handle owned by [`Worker`].
+enum ActiveInput {
+    Hook(Box<dyn InputHandle>),
+    RawHid(RawHidHandle),
+}
+
+impl ActiveInput {
+    fn stop(self) {
+        match self {
+            Self::Hook(handle) => {
+                let _ = handle.stop();
+            }
+            Self::RawHid(mut handle) => handle.shutdown(),
+        }
+    }
+}
+
 /// The worker's owned state. Constructed on the worker thread only.
 struct Worker {
     config: AppConfig,
@@ -238,7 +260,7 @@ struct Worker {
     engine: Option<Engine<WasapiBackend>>,
     watcher: Option<AudioWatcher>,
     pending_audio: Arc<PendingAudioChanges>,
-    input: Option<Box<dyn InputHandle>>,
+    input: Option<ActiveInput>,
     knob_tx: mpsc::Sender<KnobEvent>,
     self_tx: Sender<WorkerMessage>,
     out: Sender<RuntimeEvent>,
@@ -286,6 +308,10 @@ impl Worker {
                     self.handle_external_audio_sync();
                     true
                 }
+                WorkerMessage::RawHidStatus(status) => {
+                    self.handle_raw_hid_status(status);
+                    true
+                }
                 WorkerMessage::Command(UiCommand::Shutdown) => false,
                 WorkerMessage::Command(command) => {
                     self.handle_command(command);
@@ -298,7 +324,7 @@ impl Worker {
         }
 
         if let Some(handle) = self.input.take() {
-            let _ = handle.stop();
+            handle.stop();
         }
         // Unregister COM callbacks while the COM apartment owned by `engine`
         // is still alive, then release COM and close the input bridge.
@@ -408,31 +434,70 @@ impl Worker {
     /// (Re)starts the active input backend (`KeyboardHook` or `RawHid`).
     fn start_input(&mut self) {
         if let Some(handle) = self.input.take() {
-            let _ = handle.stop();
+            handle.stop();
         }
 
-        let source = match create_input_source(&self.config) {
-            Ok(source) => source,
-            Err(error) => {
-                self.warn(format!(
-                    "The input backend could not be configured: {error}"
-                ));
-                return;
+        match &self.config.input {
+            InputConfig::KeyboardHook { .. } => {
+                let _ = self
+                    .out
+                    .send_blocking(RuntimeEvent::RawHidStatus(RawHidStatus::default()));
+                let source = match KeyboardHookSource::from_input_config(&self.config.input) {
+                    Ok(source) => source,
+                    Err(error) => {
+                        self.warn(format!(
+                            "The keyboard hook could not be configured: {error}"
+                        ));
+                        return;
+                    }
+                };
+                match (Box::new(source) as Box<dyn InputSource>).start(self.knob_tx.clone()) {
+                    Ok(handle) => {
+                        log::log_line("INFO", "input backend started: keyboard-hook");
+                        self.input = Some(ActiveInput::Hook(handle));
+                    }
+                    Err(error) => {
+                        self.warn(format!("The keyboard hook could not start: {error}"));
+                    }
+                }
             }
-        };
-
-        let backend_name = source.name();
-        match source.start(self.knob_tx.clone()) {
-            Ok(handle) => {
-                log::log_line("INFO", &format!("input backend started: {backend_name}"));
-                self.input = Some(handle);
-            }
-            Err(error) => {
-                self.warn(format!(
-                    "The `{backend_name}` input backend could not start: {error}"
-                ));
+            InputConfig::RawHid => {
+                let tx = self.self_tx.clone();
+                let on_status = Arc::new(move |status: RawHidStatus| {
+                    let _ = tx.try_send(WorkerMessage::RawHidStatus(status));
+                });
+                let source = RawHidSource::new(self.config.selected_hid_devices.clone())
+                    .with_status_callback(on_status);
+                match source.start_raw_hid(self.knob_tx.clone()) {
+                    Ok(handle) => {
+                        log::log_line("INFO", "input backend started: raw-hid");
+                        self.input = Some(ActiveInput::RawHid(handle));
+                    }
+                    Err(error) => {
+                        self.warn(format!("The QMK Raw HID backend could not start: {error}"));
+                    }
+                }
             }
         }
+    }
+
+    /// Processes a live status snapshot from `RawHidSource`, logging any open
+    /// errors and refreshing the enumerated HID device list on hotplug.
+    fn handle_raw_hid_status(&mut self, status: RawHidStatus) {
+        if !self.config.input.is_raw_hid() {
+            return;
+        }
+        for error in &status.errors {
+            log::log_line("WARN", error);
+        }
+        if let Some(first_error) = status.errors.first() {
+            self.warning = Some(first_error.clone());
+            let _ = self
+                .out
+                .send_blocking(RuntimeEvent::Warning(first_error.clone()));
+        }
+        let _ = self.out.send_blocking(RuntimeEvent::RawHidStatus(status));
+        self.refresh_hid();
     }
 
     fn handle_knob(&mut self, event: KnobEvent) {
@@ -492,7 +557,12 @@ impl Worker {
                 }
                 self.refresh();
             }
-            UiCommand::RefreshHid => self.refresh_hid(),
+            UiCommand::RefreshHid => {
+                if let Some(ActiveInput::RawHid(handle)) = &self.input {
+                    handle.request_rescan();
+                }
+                self.refresh_hid();
+            }
             UiCommand::Shutdown => {}
         }
     }
@@ -514,7 +584,7 @@ impl Worker {
         }
 
         let input_changed = config.input != self.config.input
-            || (matches!(&config.input, InputConfig::RawHid)
+            || (config.input.is_raw_hid()
                 && config.selected_hid_devices != self.config.selected_hid_devices);
         let applied = match self.engine.as_mut() {
             Some(engine) => match engine.apply_config(config.clone()) {

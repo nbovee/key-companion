@@ -10,6 +10,7 @@ use key_companion_core::engine::{EngineSnapshot, KnobState};
 use key_companion_core::model::{
     AudioDeviceInfo, DeviceDirection, EndpointTarget, HidDeviceId, HidDeviceInfo, KnobId, Volume,
 };
+use key_companion_win::RawHidStatus;
 
 use crate::runtime::{RuntimeEvent, RuntimeHandle};
 use crate::tray::{TrayManager, knob_direction};
@@ -95,9 +96,6 @@ pub(crate) struct DeviceOption {
 pub(crate) struct AppState {
     /// Last configuration the user is editing.
     pub(crate) config: AppConfig,
-    /// Most recent `KeyboardHook` keymap, preserved across backend toggles so
-    /// switching to Raw HID and back restores any customized F-key bindings.
-    last_keyboard_hook: InputConfig,
     /// Live engine snapshot.
     pub(crate) snapshot: EngineSnapshot,
     /// Per-knob mute state, for tray checkmarks.
@@ -106,6 +104,8 @@ pub(crate) struct AppState {
     pub(crate) devices: Vec<AudioDeviceInfo>,
     /// Connected USB HID devices.
     pub(crate) hid_devices: Vec<HidDeviceInfo>,
+    /// Live open-device and error status reported by the Raw HID backend.
+    pub(crate) raw_hid_status: RawHidStatus,
     /// Last non-fatal problem, or `None`.
     pub(crate) warning: Option<String>,
     /// Where configuration is loaded from and auto-saved to.
@@ -135,17 +135,13 @@ impl AppState {
         runtime: RuntimeHandle,
         warning: Option<String>,
     ) -> Self {
-        let last_keyboard_hook = match &config.input {
-            InputConfig::KeyboardHook { .. } => config.input.clone(),
-            InputConfig::RawHid => InputConfig::default_keyboard_hook(),
-        };
         Self {
             config,
-            last_keyboard_hook,
             snapshot: EngineSnapshot { knobs: Vec::new() },
             muted: Vec::new(),
             devices: Vec::new(),
             hid_devices: Vec::new(),
+            raw_hid_status: RawHidStatus::default(),
             warning,
             config_path,
             log_path,
@@ -179,15 +175,13 @@ impl AppState {
             }
             RuntimeEvent::Devices(devices) => self.devices = devices,
             RuntimeEvent::Hid(hid) => self.hid_devices = hid,
+            RuntimeEvent::RawHidStatus(status) => self.raw_hid_status = status,
             RuntimeEvent::Config {
                 config,
                 snapshot,
                 muted,
                 warning,
             } => {
-                if matches!(&config.input, InputConfig::KeyboardHook { .. }) {
-                    self.last_keyboard_hook = config.input.clone();
-                }
                 self.config = config;
                 self.snapshot = snapshot;
                 self.muted = muted;
@@ -252,9 +246,6 @@ impl AppState {
 
         match candidate.validate() {
             Ok(()) => {
-                if matches!(&candidate.input, InputConfig::KeyboardHook { .. }) {
-                    self.last_keyboard_hook = candidate.input.clone();
-                }
                 self.config = candidate.clone();
                 self.runtime.apply_config(candidate);
                 self.sync_trays();
@@ -341,10 +332,7 @@ impl AppState {
 
     /// Switches between Keyboard Hook (`F13`–`F24`) and QMK Raw HID (`0xFF60:0x61`).
     pub(crate) fn set_input_backend(&mut self, choice: InputBackendChoice, cx: &mut Context<Self>) {
-        let fallback_hook = self.last_keyboard_hook.clone();
-        self.edit_config(cx, |config| {
-            set_input_backend_in_config(config, choice, &fallback_hook)
-        });
+        self.edit_config(cx, |config| set_input_backend_in_config(config, choice));
     }
 
     /// Nudges a volume knob by one configured step.
@@ -768,30 +756,30 @@ pub(crate) fn toggle_hid_in_config(config: &mut AppConfig, device: HidDeviceId) 
     true
 }
 
-/// Switches `config.input` between `KeyboardHook` and `RawHid`.
-///
-/// When switching back to `KeyboardHook`, restores `fallback_hook` (if it is a
-/// `KeyboardHook` variant) or falls back to [`InputConfig::default_keyboard_hook`].
+/// Switches `config.input` between `KeyboardHook` (default `F13`–`F21` bindings)
+/// and `RawHid`.
 pub(crate) fn set_input_backend_in_config(
     config: &mut AppConfig,
     choice: InputBackendChoice,
-    fallback_hook: &InputConfig,
 ) -> bool {
-    match (choice, &config.input) {
-        (InputBackendChoice::KeyboardHook, InputConfig::KeyboardHook { .. })
-        | (InputBackendChoice::RawHid, InputConfig::RawHid) => false,
-        (InputBackendChoice::RawHid, InputConfig::KeyboardHook { .. }) => {
+    match (choice, config.input.is_raw_hid()) {
+        (InputBackendChoice::KeyboardHook, false) | (InputBackendChoice::RawHid, true) => false,
+        (InputBackendChoice::RawHid, false) => {
             config.input = InputConfig::RawHid;
             true
         }
-        (InputBackendChoice::KeyboardHook, InputConfig::RawHid) => {
-            config.input = match fallback_hook {
-                InputConfig::KeyboardHook { .. } => fallback_hook.clone(),
-                InputConfig::RawHid => InputConfig::default_keyboard_hook(),
-            };
+        (InputBackendChoice::KeyboardHook, true) => {
+            config.input = InputConfig::default_keyboard_hook();
             true
         }
     }
+}
+
+/// Returns whether a HID device currently has an open QMK Raw HID reader.
+#[must_use]
+pub(crate) fn is_hid_open(status: &RawHidStatus, device: &HidDeviceInfo) -> bool {
+    let id = device.id();
+    status.open_devices.iter().any(|open| open.id == id)
 }
 
 /// Returns whether a HID device is selected.
@@ -1075,28 +1063,19 @@ mod tests {
     }
 
     #[test]
-    fn switching_input_backend_toggles_cleanly_and_restores_keymaps() {
+    fn switching_input_backend_toggles_cleanly() {
         let mut config = AppConfig::default();
-        assert!(set_key_in_config(
-            &mut config,
-            KnobId::Q0,
-            KeySlot::Press,
-            FunctionKey::F24
-        ));
-        let saved_hook = config.input.clone();
 
         // Choosing the already-active backend is a no-op.
         assert!(!set_input_backend_in_config(
             &mut config,
             InputBackendChoice::KeyboardHook,
-            &saved_hook
         ));
 
         // Toggle to Raw HID.
         assert!(set_input_backend_in_config(
             &mut config,
             InputBackendChoice::RawHid,
-            &saved_hook
         ));
         assert_eq!(
             config.input,
@@ -1107,15 +1086,16 @@ mod tests {
         assert!(!set_input_backend_in_config(
             &mut config,
             InputBackendChoice::RawHid,
-            &saved_hook
         ));
 
-        // Toggle back to Keyboard Hook and verify custom F24 keymap was restored.
+        // Toggle back to Keyboard Hook restores the default F13–F21 bindings.
         assert!(set_input_backend_in_config(
             &mut config,
             InputBackendChoice::KeyboardHook,
-            &saved_hook
         ));
-        assert_eq!(config.input, saved_hook);
+        assert_eq!(
+            config.input,
+            key_companion_core::config::InputConfig::default_keyboard_hook()
+        );
     }
 }

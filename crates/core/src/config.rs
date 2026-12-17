@@ -114,6 +114,12 @@ impl InputConfig {
             },
         }
     }
+
+    /// Returns whether this configuration selects the QMK Raw HID backend.
+    #[must_use]
+    pub const fn is_raw_hid(&self) -> bool {
+        matches!(self, Self::RawHid)
+    }
 }
 
 /// Ceiling volume for a [`KnobRole::DeviceMix`].
@@ -935,6 +941,7 @@ role = { mode = "volume", target = { kind = "default_render" }, step = 0.0, pres
         let config = config_with_role(KnobRole::Unassigned);
         let text = config.to_toml_string().unwrap();
         assert!(text.contains("backend = \"raw_hid\""));
+        assert!(!text.contains("q11_left"), "toml was:\n{text}");
         assert_eq!(AppConfig::from_toml_str(&text).unwrap(), config);
     }
 

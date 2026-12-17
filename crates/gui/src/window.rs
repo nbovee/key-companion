@@ -22,8 +22,8 @@ use key_companion_win::matching_raw_hid_device_count;
 
 use crate::state::{
     AppState, InputBackendChoice, KeySlot, MixSide, PickerKey, RoleChoice, STEP_CHOICES,
-    all_function_keys, device_options, is_hid_selected, is_knob_active, key_for, knob_config,
-    linked_master, role_choice, step_label, target_label,
+    all_function_keys, device_options, is_hid_open, is_hid_selected, is_knob_active, key_for,
+    knob_config, linked_master, role_choice, step_label, target_label,
 };
 
 const BG: u32 = 0x14161c;
@@ -889,52 +889,81 @@ fn key_picker(
 /// HID devices plus toggleable input-backend selector.
 fn hid_card(state: &AppState, entity: &Entity<AppState>) -> impl IntoElement {
     let keyboard_hook_active = matches!(state.config.input, InputConfig::KeyboardHook { .. });
-    let raw_hid_active = matches!(state.config.input, InputConfig::RawHid);
-    let raw_hid_matches =
+    let raw_hid_active = state.config.input.is_raw_hid();
+    let open_count = state.raw_hid_status.open_devices.len();
+    let has_open_errors = !state.raw_hid_status.errors.is_empty();
+    let ready_matches =
         matching_raw_hid_device_count(&state.config.selected_hid_devices, &state.hid_devices);
     let select_hook = entity.clone();
     let select_raw_hid = entity.clone();
     let refresh = entity.clone();
 
     let raw_hid_badge = if raw_hid_active {
-        if raw_hid_matches > 0 {
-            let suffix = if raw_hid_matches == 1 { "" } else { "s" };
-            (format!("Active · {raw_hid_matches} device{suffix}"), GREEN)
+        if open_count > 0 {
+            let color = if has_open_errors { AMBER } else { GREEN };
+            (format!("Active · {open_count} open"), color)
+        } else if has_open_errors {
+            ("Open error".to_owned(), RED)
         } else {
             ("Waiting for device".to_owned(), AMBER)
         }
-    } else if raw_hid_matches > 0 {
-        let suffix = if raw_hid_matches == 1 { "" } else { "s" };
-        (format!("Ready · {raw_hid_matches} device{suffix}"), MUTED)
+    } else if ready_matches > 0 {
+        let suffix = if ready_matches == 1 { "" } else { "s" };
+        (format!("Ready · {ready_matches} device{suffix}"), MUTED)
     } else {
         ("Inactive".to_owned(), MUTED)
     };
 
     let device_hint = if raw_hid_active {
         if state.config.selected_hid_devices.is_empty() {
-            "Listening on every connected QMK Raw HID device. Check devices below to filter."
+            "Listening on every connected QMK Raw HID keyboard. Check keyboards below to filter."
         } else {
-            "Filtering QMK Raw HID input to the checked devices below."
+            "Filtering QMK Raw HID input to the checked keyboards below."
         }
     } else {
         "Check QMK Raw HID keyboards below to filter when using the QMK Raw HID backend."
     };
 
+    let raw_hid_devices: Vec<&HidDeviceInfo> = state
+        .hid_devices
+        .iter()
+        .filter(|device| device.has_raw_hid || is_hid_selected(&state.config, device))
+        .collect();
+    let other_hid_devices: Vec<&HidDeviceInfo> = state
+        .hid_devices
+        .iter()
+        .filter(|device| !device.has_raw_hid && !is_hid_selected(&state.config, device))
+        .collect();
+
     let mut devices = div().flex().flex_col().gap_2();
-    if state.hid_devices.is_empty() {
+    if raw_hid_devices.is_empty() {
         devices = devices.child(
             div()
                 .text_sm()
                 .text_color(rgb(MUTED))
-                .child("No HID devices detected. Plug in a keyboard and refresh."),
+                .child("No QMK Raw HID keyboards detected. Plug in a QMK keyboard and refresh."),
         );
     } else {
-        for device in &state.hid_devices {
+        for device in raw_hid_devices {
             let entity = entity.clone();
             let id = device.id();
-            devices = devices.child(hid_row(state, device).on_click(move |_, _, cx| {
-                entity.update(cx, |state, cx| state.toggle_hid(id.clone(), cx));
-            }));
+            let open = raw_hid_active && is_hid_open(&state.raw_hid_status, device);
+            devices = devices.child(hid_row(state, device, true, open).on_click(
+                move |_, _, cx| {
+                    entity.update(cx, |state, cx| state.toggle_hid(id.clone(), cx));
+                },
+            ));
+        }
+    }
+
+    if !other_hid_devices.is_empty() {
+        devices = devices.child(
+            div()
+                .pt_2()
+                .child(field_label("Other USB HID devices (read-only)")),
+        );
+        for device in other_hid_devices {
+            devices = devices.child(hid_row(state, device, false, false));
         }
     }
 
@@ -988,7 +1017,7 @@ fn hid_card(state: &AppState, entity: &Entity<AppState>) -> impl IntoElement {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(field_label("Connected devices"))
+                        .child(field_label("QMK Raw HID keyboards"))
                         .child(div().text_xs().text_color(rgb(MUTED)).child(device_hint)),
                 )
                 .child(
@@ -1065,8 +1094,14 @@ fn startup_card(state: &AppState, entity: &Entity<AppState>) -> impl IntoElement
         )
 }
 
-/// One HID device row with a selection checkbox and badges.
-fn hid_row(state: &AppState, device: &HidDeviceInfo) -> Stateful<Div> {
+/// One HID device row, interactive with a selection checkbox for QMK Raw HID
+/// keyboards and read-only for other USB HID devices.
+fn hid_row(
+    state: &AppState,
+    device: &HidDeviceInfo,
+    selectable: bool,
+    open: bool,
+) -> Stateful<Div> {
     let selected = is_hid_selected(&state.config, device);
     let product = if device.product.is_empty() {
         "(unknown device)"
@@ -1080,7 +1115,7 @@ fn hid_row(state: &AppState, device: &HidDeviceInfo) -> Stateful<Div> {
     };
     let id = device.id();
 
-    div()
+    let mut row = div()
         .id(format!("hid-{id}"))
         .flex()
         .items_center()
@@ -1095,56 +1130,61 @@ fn hid_row(state: &AppState, device: &HidDeviceInfo) -> Stateful<Div> {
             rgb(CARD_DEEP)
         })
         .border_1()
-        .border_color(if selected { rgb(0x1d6a82) } else { rgb(BORDER) })
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(ROW_HOVER)))
-        .child(
+        .border_color(if selected { rgb(0x1d6a82) } else { rgb(BORDER) });
+
+    if selectable {
+        row = row.cursor_pointer().hover(|style| style.bg(rgb(ROW_HOVER)));
+    }
+
+    let mut content = div().flex().items_center().gap_3();
+    if selectable {
+        content = content.child(
             div()
                 .flex()
                 .items_center()
-                .gap_3()
+                .justify_center()
+                .size(px(18.))
+                .rounded_sm()
+                .border_1()
+                .border_color(if selected { rgb(ACCENT) } else { rgb(BORDER) })
+                .bg(if selected { rgb(ACCENT) } else { rgb(CARD) })
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(0x0b0d12))
+                .child(if selected { "✓" } else { "" }),
+        );
+    }
+
+    row.child(
+        content.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .size(px(18.))
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(if selected { rgb(ACCENT) } else { rgb(BORDER) })
-                        .bg(if selected { rgb(ACCENT) } else { rgb(CARD) })
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(0x0b0d12))
-                        .child(if selected { "✓" } else { "" }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
+                        .gap_2()
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(format!("{product}{manufacturer}")),
-                                )
-                                .when(device.has_raw_hid, |this| {
-                                    this.child(badge("QMK Raw HID", AMBER))
-                                }),
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if selectable { rgb(TEXT) } else { rgb(MUTED) })
+                                .child(format!("{product}{manufacturer}")),
                         )
-                        .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                            "{id} · {} HID interface{}",
-                            device.interface_count,
-                            if device.interface_count == 1 { "" } else { "s" }
-                        ))),
-                ),
-        )
+                        .when(device.has_raw_hid, |this| {
+                            this.child(badge("QMK Raw HID", AMBER))
+                        })
+                        .when(open, |this| this.child(badge("Open", GREEN))),
+                )
+                .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                    "{id} · {} HID interface{}",
+                    device.interface_count,
+                    if device.interface_count == 1 { "" } else { "s" }
+                ))),
+        ),
+    )
 }
 
 /// One clickable input-backend option row.

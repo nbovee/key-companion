@@ -28,6 +28,8 @@ windows = { version = "0.62", default-features = false, features = [
     # Required for Launch-at-Login registry registration and named kernel objects.
     "Win32_System_Registry",
     "Win32_Security",
+    # Required for `CM_Register_Notification` event-driven USB HID hotplug.
+    "Win32_Devices_DeviceAndDriverInstallation",
 ] }
 windows-core = "0.62"
 winresource = "0.1"
