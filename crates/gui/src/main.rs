@@ -57,15 +57,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
-    let (config, config_path, mut warning) = load_config(&cli);
-    let log_path = log::init(&config_path);
-    if let Some(message) = &warning {
-        log::log_line("WARN", message);
-    }
-
     let (tray_tx, tray_rx) = async_channel::unbounded::<TrayCommand>();
 
-    let _instance_guard = if cli.allow_multiple {
+    let mut instance_warning = None;
+    let instance_guard = if cli.allow_multiple {
         None
     } else {
         let activate_tx = tray_tx.clone();
@@ -74,22 +69,31 @@ fn main() -> ExitCode {
         }) {
             Ok(SingleInstanceOutcome::Primary(guard)) => Some(guard),
             Ok(SingleInstanceOutcome::SecondarySignaled) => {
-                log::log_line(
-                    "INFO",
-                    "another instance is already running; signalled it to open settings",
-                );
+                // Exit immediately without touching or truncating the primary
+                // instance's log file.
                 return ExitCode::SUCCESS;
             }
             Err(error) => {
-                let message = format!("Could not acquire single-instance lock: {error}");
-                log::log_line("WARN", &message);
-                if warning.is_none() {
-                    warning = Some(message);
-                }
+                instance_warning = Some(format!("Could not acquire single-instance lock: {error}"));
                 None
             }
         }
     };
+
+    let (config, config_path, mut warning) = load_config(&cli);
+    let log_path = log::init(
+        &config_path,
+        !cli.allow_multiple && instance_guard.is_some(),
+    );
+    if let Some(message) = &warning {
+        log::log_line("WARN", message);
+    }
+    if let Some(message) = instance_warning {
+        log::log_line("WARN", &message);
+        if warning.is_none() {
+            warning = Some(message);
+        }
+    }
 
     let autostart = match is_autostart_enabled() {
         Ok(enabled) => enabled,
@@ -138,6 +142,7 @@ fn main() -> ExitCode {
 
     tray::clear_event_handlers();
     shutdown.shutdown();
+    drop(instance_guard);
     log::log_line("INFO", "key-companion-gui exited cleanly");
     ExitCode::SUCCESS
 }

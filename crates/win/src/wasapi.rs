@@ -37,8 +37,10 @@ pub enum AudioChangeEvent {
 /// Event-driven watcher for external WASAPI volume/mute changes and device
 /// hotplug or default-device switches.
 ///
-/// Construct one on the same COM-initialized thread as [`WasapiBackend`].
-/// Every COM callback is cleanly unregistered on drop; idle CPU usage is 0%.
+/// Acquires its own COM apartment reference on the constructing thread and is
+/// intentionally `!Send`/`!Sync`, so COM callbacks are always unregistered
+/// before COM is uninitialized regardless of drop order relative to
+/// [`WasapiBackend`]. Idle CPU usage is 0%.
 pub struct AudioWatcher {
     inner: ffi::AudioWatcherInner,
 }
@@ -71,11 +73,13 @@ impl AudioWatcher {
 /// `WASAPI`-backed [`AudioBackend`] for the active playback and recording endpoints.
 ///
 /// Construct one with [`WasapiBackend::new`] on the thread that will use it.
-/// The type is intentionally `!Send` and `!Sync`: COM must be uninitialized on
-/// the same thread that initialized it.
+/// Holds a reusable `IMMDeviceEnumerator` for the lifetime of the backend so
+/// volume/mute calls avoid repeated `CoCreateInstance` round-trips. The type
+/// is intentionally `!Send` and `!Sync`: COM must be uninitialized on the same
+/// thread that initialized it.
 #[derive(Debug)]
 pub struct WasapiBackend {
-    _com: ffi::ComGuard,
+    inner: ffi::BackendInner,
 }
 
 impl WasapiBackend {
@@ -84,37 +88,37 @@ impl WasapiBackend {
     /// # Errors
     ///
     /// Returns [`Error::AudioBackend`] if COM cannot be initialized on the
-    /// current thread.
+    /// current thread or if the device enumerator cannot be created.
     pub fn new() -> Result<Self> {
         Ok(Self {
-            _com: ffi::ComGuard::new()?,
+            inner: ffi::BackendInner::new()?,
         })
     }
 }
 
 impl AudioBackend for WasapiBackend {
     fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>> {
-        ffi::list_devices()
+        self.inner.list_devices()
     }
 
     fn get_volume(&self, target: &EndpointTarget) -> Result<Volume> {
-        ffi::get_volume(target)
+        self.inner.get_volume(target)
     }
 
     fn set_volume(&self, target: &EndpointTarget, volume: Volume) -> Result<()> {
-        ffi::set_volume(target, volume)
+        self.inner.set_volume(target, volume)
     }
 
     fn get_mute(&self, target: &EndpointTarget) -> Result<bool> {
-        ffi::get_mute(target)
+        self.inner.get_mute(target)
     }
 
     fn set_mute(&self, target: &EndpointTarget, muted: bool) -> Result<()> {
-        ffi::set_mute(target, muted)
+        self.inner.set_mute(target, muted)
     }
 
     fn resolve_id(&self, target: &EndpointTarget) -> Result<Option<DeviceId>> {
-        ffi::resolve_id(target)
+        self.inner.resolve_id(target)
     }
 }
 
@@ -438,12 +442,56 @@ mod ffi {
         Ok(devices)
     }
 
+    /// Owns the reusable `IMMDeviceEnumerator` and the thread's COM apartment guard.
+    ///
+    /// Field order is load-bearing: `enumerator` must drop (calling COM
+    /// `Release`) *before* `_com` calls `CoUninitialize`.
+    #[derive(Debug)]
+    pub(super) struct BackendInner {
+        enumerator: IMMDeviceEnumerator,
+        _com: ComGuard,
+    }
+
+    impl BackendInner {
+        pub(super) fn new() -> Result<Self> {
+            let com = ComGuard::new()?;
+            let enumerator = create_enumerator()?;
+            Ok(Self {
+                enumerator,
+                _com: com,
+            })
+        }
+
+        pub(super) fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>> {
+            list_devices(&self.enumerator)
+        }
+
+        pub(super) fn get_volume(&self, target: &EndpointTarget) -> Result<Volume> {
+            get_volume(&self.enumerator, target)
+        }
+
+        pub(super) fn set_volume(&self, target: &EndpointTarget, volume: Volume) -> Result<()> {
+            set_volume(&self.enumerator, target, volume)
+        }
+
+        pub(super) fn get_mute(&self, target: &EndpointTarget) -> Result<bool> {
+            get_mute(&self.enumerator, target)
+        }
+
+        pub(super) fn set_mute(&self, target: &EndpointTarget, muted: bool) -> Result<()> {
+            set_mute(&self.enumerator, target, muted)
+        }
+
+        pub(super) fn resolve_id(&self, target: &EndpointTarget) -> Result<Option<DeviceId>> {
+            resolve_id(&self.enumerator, target)
+        }
+    }
+
     /// Enumerates every active playback and recording endpoint.
-    pub(super) fn list_devices() -> Result<Vec<AudioDeviceInfo>> {
-        let enumerator = create_enumerator()?;
-        let mut devices = collect_direction(&enumerator, eRender, DeviceDirection::Render)?;
+    fn list_devices(enumerator: &IMMDeviceEnumerator) -> Result<Vec<AudioDeviceInfo>> {
+        let mut devices = collect_direction(enumerator, eRender, DeviceDirection::Render)?;
         devices.extend(collect_direction(
-            &enumerator,
+            enumerator,
             eCapture,
             DeviceDirection::Capture,
         )?);
@@ -486,33 +534,38 @@ mod ffi {
     }
 
     /// Resolves any [`EndpointTarget`] to a concrete endpoint.
-    fn resolve_device(target: &EndpointTarget) -> Result<IMMDevice> {
-        let enumerator = create_enumerator()?;
+    fn resolve_device(
+        enumerator: &IMMDeviceEnumerator,
+        target: &EndpointTarget,
+    ) -> Result<IMMDevice> {
         match target {
-            EndpointTarget::DefaultRender => default_endpoint(&enumerator, eRender, eConsole),
-            EndpointTarget::DefaultCapture => default_endpoint(&enumerator, eCapture, eConsole),
+            EndpointTarget::DefaultRender => default_endpoint(enumerator, eRender, eConsole),
+            EndpointTarget::DefaultCapture => default_endpoint(enumerator, eCapture, eConsole),
             EndpointTarget::DefaultCommunicationsRender => {
-                default_endpoint(&enumerator, eRender, eCommunications)
+                default_endpoint(enumerator, eRender, eCommunications)
             }
             EndpointTarget::DefaultCommunicationsCapture => {
-                default_endpoint(&enumerator, eCapture, eCommunications)
+                default_endpoint(enumerator, eCapture, eCommunications)
             }
-            EndpointTarget::ById { id } => device_by_id(&enumerator, id.as_str()),
+            EndpointTarget::ById { id } => device_by_id(enumerator, id.as_str()),
             EndpointTarget::ByName { name } => {
-                let devices = list_devices()?;
+                let devices = list_devices(enumerator)?;
                 let device = resolve_device_by_name(&devices, name)?;
-                device_by_id(&enumerator, device.id.as_str())
+                device_by_id(enumerator, device.id.as_str())
             }
         }
     }
 
     /// Resolves any [`EndpointTarget`] to its canonical endpoint id, or `None`
     /// when the target does not currently point to an active device.
-    pub(super) fn resolve_id(target: &EndpointTarget) -> Result<Option<DeviceId>> {
+    fn resolve_id(
+        enumerator: &IMMDeviceEnumerator,
+        target: &EndpointTarget,
+    ) -> Result<Option<DeviceId>> {
         if let EndpointTarget::ById { id } = target {
             return Ok(Some(id.clone()));
         }
-        match resolve_device(target) {
+        match resolve_device(enumerator, target) {
             Ok(device) => Ok(Some(DeviceId::new(device_id(&device)?)?)),
             Err(Error::DeviceNotFound(_)) => Ok(None),
             Err(error) => Err(error),
@@ -520,8 +573,11 @@ mod ffi {
     }
 
     /// Activates `IAudioEndpointVolume` on the resolved endpoint.
-    fn endpoint_volume(target: &EndpointTarget) -> Result<IAudioEndpointVolume> {
-        let device = resolve_device(target)?;
+    fn endpoint_volume(
+        enumerator: &IMMDeviceEnumerator,
+        target: &EndpointTarget,
+    ) -> Result<IAudioEndpointVolume> {
+        let device = resolve_device(enumerator, target)?;
 
         // SAFETY: `device` is a live `IMMDevice`; `Activate` returns an owned interface for
         // the requested `IAudioEndpointVolume` IID. No activation parameters are needed for
@@ -532,8 +588,8 @@ mod ffi {
     }
 
     /// Reads the master volume scalar in `[0.0, 1.0]`.
-    pub(super) fn get_volume(target: &EndpointTarget) -> Result<Volume> {
-        let endpoint = endpoint_volume(target)?;
+    fn get_volume(enumerator: &IMMDeviceEnumerator, target: &EndpointTarget) -> Result<Volume> {
+        let endpoint = endpoint_volume(enumerator, target)?;
         // SAFETY: `endpoint` is a live `IAudioEndpointVolume`; the method returns a
         // documented scalar value and does not retain the interface.
         let scalar = unsafe { endpoint.GetMasterVolumeLevelScalar() }
@@ -542,8 +598,12 @@ mod ffi {
     }
 
     /// Writes the master volume scalar.
-    pub(super) fn set_volume(target: &EndpointTarget, volume: Volume) -> Result<()> {
-        let endpoint = endpoint_volume(target)?;
+    fn set_volume(
+        enumerator: &IMMDeviceEnumerator,
+        target: &EndpointTarget,
+        volume: Volume,
+    ) -> Result<()> {
+        let endpoint = endpoint_volume(enumerator, target)?;
         // SAFETY: `endpoint` is a live `IAudioEndpointVolume`; passing a pointer
         // to our static `KEY_COMPANION_EVENT_CONTEXT` GUID tags self-originated
         // changes so `IAudioEndpointVolumeCallback` ignores them, and `Volume`
@@ -556,8 +616,8 @@ mod ffi {
     }
 
     /// Reads the endpoint's mute flag.
-    pub(super) fn get_mute(target: &EndpointTarget) -> Result<bool> {
-        let endpoint = endpoint_volume(target)?;
+    fn get_mute(enumerator: &IMMDeviceEnumerator, target: &EndpointTarget) -> Result<bool> {
+        let endpoint = endpoint_volume(enumerator, target)?;
         // SAFETY: `endpoint` is a live `IAudioEndpointVolume`; `GetMute` writes a `BOOL`
         // into the returned value and does not retain the interface.
         let muted = unsafe { endpoint.GetMute() }
@@ -566,8 +626,12 @@ mod ffi {
     }
 
     /// Writes the endpoint's mute flag.
-    pub(super) fn set_mute(target: &EndpointTarget, muted: bool) -> Result<()> {
-        let endpoint = endpoint_volume(target)?;
+    fn set_mute(
+        enumerator: &IMMDeviceEnumerator,
+        target: &EndpointTarget,
+        muted: bool,
+    ) -> Result<()> {
+        let endpoint = endpoint_volume(enumerator, target)?;
         // SAFETY: `endpoint` is a live `IAudioEndpointVolume`; passing a pointer
         // to our static `KEY_COMPANION_EVENT_CONTEXT` GUID tags self-originated
         // changes so `IAudioEndpointVolumeCallback` ignores them.
@@ -577,6 +641,7 @@ mod ffi {
 
     #[allow(clippy::inline_always, clippy::ref_as_ptr)]
     mod callbacks {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
         use std::sync::Arc;
 
         use windows::Win32::Foundation::PROPERTYKEY;
@@ -591,6 +656,15 @@ mod ffi {
 
         use super::{AudioChangeEvent, KEY_COMPANION_EVENT_CONTEXT};
 
+        /// Invokes a user callback inside `catch_unwind` so a panic can never
+        /// unwind across a COM `extern "system"` boundary.
+        fn invoke_callback(
+            on_change: &Arc<dyn Fn(AudioChangeEvent) + Send + Sync>,
+            event: AudioChangeEvent,
+        ) {
+            let _ = catch_unwind(AssertUnwindSafe(|| on_change(event)));
+        }
+
         /// COM callback for device hotplug, state changes, and default-device switches.
         #[implement(IMMNotificationClient)]
         pub(super) struct DeviceNotificationClient {
@@ -603,17 +677,17 @@ mod ffi {
                 _pwstrdeviceid: &PCWSTR,
                 _dwnewstate: DEVICE_STATE,
             ) -> windows::core::Result<()> {
-                (self.on_change)(AudioChangeEvent::DevicesChanged);
+                invoke_callback(&self.on_change, AudioChangeEvent::DevicesChanged);
                 Ok(())
             }
 
             fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
-                (self.on_change)(AudioChangeEvent::DevicesChanged);
+                invoke_callback(&self.on_change, AudioChangeEvent::DevicesChanged);
                 Ok(())
             }
 
             fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
-                (self.on_change)(AudioChangeEvent::DevicesChanged);
+                invoke_callback(&self.on_change, AudioChangeEvent::DevicesChanged);
                 Ok(())
             }
 
@@ -623,7 +697,7 @@ mod ffi {
                 _role: ERole,
                 _pwstrdefaultdeviceid: &PCWSTR,
             ) -> windows::core::Result<()> {
-                (self.on_change)(AudioChangeEvent::DevicesChanged);
+                invoke_callback(&self.on_change, AudioChangeEvent::DevicesChanged);
                 Ok(())
             }
 
@@ -655,7 +729,7 @@ mod ffi {
                 // `OnNotify`. We only read the `guidEventContext` field.
                 let context = unsafe { (*pnotify).guidEventContext };
                 if context != KEY_COMPANION_EVENT_CONTEXT {
-                    (self.on_change)(AudioChangeEvent::VolumeOrMuteChanged);
+                    invoke_callback(&self.on_change, AudioChangeEvent::VolumeOrMuteChanged);
                 }
                 Ok(())
             }
@@ -665,16 +739,21 @@ mod ffi {
     use callbacks::{DeviceNotificationClient, VolumeNotificationClient};
 
     /// Manages COM notification registrations and unregisters them cleanly on drop.
+    ///
+    /// Field order is load-bearing: `watched`, `device_client`, and `enumerator`
+    /// are unregistered in `Drop` and released *before* `_com` calls
+    /// `CoUninitialize`.
     pub(super) struct AudioWatcherInner {
-        enumerator: IMMDeviceEnumerator,
-        device_client: IMMNotificationClient,
-        on_change: Arc<dyn Fn(AudioChangeEvent) + Send + Sync>,
         watched: Vec<(IAudioEndpointVolume, IAudioEndpointVolumeCallback)>,
-        _not_send: PhantomData<*mut ()>,
+        device_client: IMMNotificationClient,
+        enumerator: IMMDeviceEnumerator,
+        on_change: Arc<dyn Fn(AudioChangeEvent) + Send + Sync>,
+        _com: ComGuard,
     }
 
     impl AudioWatcherInner {
         pub(super) fn new(on_change: Arc<dyn Fn(AudioChangeEvent) + Send + Sync>) -> Result<Self> {
+            let com = ComGuard::new()?;
             let enumerator = create_enumerator()?;
             let device_client: IMMNotificationClient = DeviceNotificationClient {
                 on_change: Arc::clone(&on_change),
@@ -689,11 +768,11 @@ mod ffi {
             )?;
 
             Ok(Self {
-                enumerator,
-                device_client,
-                on_change,
                 watched: Vec::new(),
-                _not_send: PhantomData,
+                device_client,
+                enumerator,
+                on_change,
+                _com: com,
             })
         }
 
@@ -702,7 +781,7 @@ mod ffi {
 
             let mut seen_ids = HashSet::new();
             for target in targets {
-                let Ok(device) = resolve_device(target) else {
+                let Ok(device) = resolve_device(&self.enumerator, target) else {
                     continue;
                 };
                 let Ok(id) = device_id(&device) else {

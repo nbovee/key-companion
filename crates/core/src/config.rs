@@ -1,8 +1,10 @@
 //! Validated, human-editable TOML configuration.
 
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -374,10 +376,13 @@ impl AppConfig {
         }
     }
 
-    /// Validates and writes the configuration to disk as TOML.
+    /// Validates and writes the configuration to disk atomically as TOML.
     ///
     /// Parent directories are created when missing, so callers can pass
-    /// [`default_config_path`] without preparing `%APPDATA%` themselves.
+    /// [`default_config_path`] without preparing `%APPDATA%` themselves. The
+    /// payload is written and flushed to a sibling temporary file before being
+    /// renamed into place so an interrupted write cannot leave `config.toml`
+    /// truncated.
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
         self.validate()?;
         let contents = self.to_toml_string()?;
@@ -389,11 +394,48 @@ impl AppConfig {
                 source,
             })?;
         }
-        fs::write(path, contents).map_err(|source| Error::ConfigIo {
+        write_file_atomically(path, contents.as_bytes()).map_err(|source| Error::ConfigIo {
             path: path.to_path_buf(),
             source,
         })
     }
+}
+
+/// Writes `bytes` to a unique sibling temporary file, flushes it to disk, and
+/// atomically renames it over `path`.
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path.file_name().map_or_else(
+        || "config.toml".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let temp_name = format!(".{file_name}.tmp.{pid}.{seq}");
+    let temp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(temp_name),
+        _ => PathBuf::from(temp_name),
+    };
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = File::create(&temp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+
+    Ok(())
 }
 
 /// Returns the default per-user configuration path:
@@ -1110,6 +1152,32 @@ role = { mode = "unassigned" }
             AppConfig::load_from_path(&path).unwrap(),
             AppConfig::default()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_overwrites_existing_file_without_leaving_temp_files() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("key-companion-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+
+        let first = AppConfig::default();
+        first.save_to_path(&path).unwrap();
+
+        let second = AppConfig {
+            input: InputConfig::RawHid,
+            ..AppConfig::default()
+        };
+        second.save_to_path(&path).unwrap();
+
+        assert_eq!(AppConfig::load_from_path(&path).unwrap(), second);
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("config.toml")]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

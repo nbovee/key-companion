@@ -972,15 +972,17 @@ fn hid_card(state: &AppState, entity: &Entity<AppState>) -> impl IntoElement {
                 .child("No QMK Raw HID keyboards detected. Plug in a QMK keyboard and refresh."),
         );
     } else {
-        for device in raw_hid_devices {
+        for (index, device) in raw_hid_devices.into_iter().enumerate() {
             let entity = entity.clone();
             let id = device.id();
             let open = raw_hid_active && is_hid_open(&state.raw_hid_status, device);
-            devices = devices.child(hid_row(state, device, true, open).on_click(
-                move |_, _, cx| {
-                    entity.update(cx, |state, cx| state.toggle_hid(id.clone(), cx));
-                },
-            ));
+            devices = devices.child(
+                hid_row(state, device, format!("hid-raw-{index}-{id}"), true, open).on_click(
+                    move |_, _, cx| {
+                        entity.update(cx, |state, cx| state.toggle_hid(id.clone(), cx));
+                    },
+                ),
+            );
         }
     }
 
@@ -990,8 +992,15 @@ fn hid_card(state: &AppState, entity: &Entity<AppState>) -> impl IntoElement {
                 .pt_2()
                 .child(field_label("Other USB HID devices (read-only)")),
         );
-        for device in other_hid_devices {
-            devices = devices.child(hid_row(state, device, false, false));
+        for (index, device) in other_hid_devices.into_iter().enumerate() {
+            let id = device.id();
+            devices = devices.child(hid_row(
+                state,
+                device,
+                format!("hid-other-{index}-{id}"),
+                false,
+                false,
+            ));
         }
     }
 
@@ -1127,6 +1136,7 @@ fn startup_card(state: &AppState, entity: &Entity<AppState>) -> impl IntoElement
 fn hid_row(
     state: &AppState,
     device: &HidDeviceInfo,
+    element_id: String,
     selectable: bool,
     open: bool,
 ) -> Stateful<Div> {
@@ -1144,7 +1154,7 @@ fn hid_row(
     let id = device.id();
 
     let mut row = div()
-        .id(format!("hid-{id}"))
+        .id(element_id)
         .flex()
         .items_center()
         .justify_between()

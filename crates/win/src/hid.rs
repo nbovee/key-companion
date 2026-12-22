@@ -7,7 +7,8 @@
 //!
 //! A single keyboard typically exposes several HID interfaces (boot keyboard,
 //! consumer control, `NKRO`, and QMK Raw HID `0xFF60:0x61`). Grouping by
-//! vendor/product/product collapses them into one device and records whether any
+//! `(vendor_id, product_id)` collapses them into one logical device matching
+//! [`key_companion_core::model::HidDeviceId`] and records whether any
 //! interface speaks QMK Raw HID.
 
 use hidapi::HidApi;
@@ -47,7 +48,7 @@ impl HidInterface {
 
 /// Enumerates connected USB HID devices.
 ///
-/// Interfaces are grouped into one entry per `(vendor_id, product_id, product)`,
+/// Interfaces are grouped into one entry per `(vendor_id, product_id)`,
 /// unnamed non-input system devices are filtered out, and the result is sorted so
 /// QMK Raw HID devices appear first, then Keychron hardware, then alphabetical
 /// product names.
@@ -82,17 +83,15 @@ pub fn list_hid_devices() -> Result<Vec<HidDeviceInfo>> {
 /// Groups HID interfaces into one [`HidDeviceInfo`] per logical device.
 ///
 /// Pure and platform-independent: pass the interfaces in any order. Interfaces
-/// sharing `(vendor_id, product_id, product)` are merged, and the result is
-/// filtered and sorted for display.
+/// sharing `(vendor_id, product_id)` are merged, and the result is filtered
+/// and sorted for display.
 #[must_use]
 pub(crate) fn aggregate_hid_interfaces(interfaces: Vec<HidInterface>) -> Vec<HidDeviceInfo> {
     let mut devices: Vec<HidDeviceInfo> = Vec::new();
 
     for interface in interfaces {
         let existing = devices.iter().position(|device| {
-            device.vendor_id == interface.vendor_id
-                && device.product_id == interface.product_id
-                && device.product == interface.product
+            device.vendor_id == interface.vendor_id && device.product_id == interface.product_id
         });
 
         if let Some(index) = existing {
@@ -101,6 +100,9 @@ pub(crate) fn aggregate_hid_interfaces(interfaces: Vec<HidInterface>) -> Vec<Hid
             device.interface_count = device.interface_count.saturating_add(1);
             if device.manufacturer.is_empty() {
                 device.manufacturer.clone_from(&interface.manufacturer);
+            }
+            if device.product.is_empty() {
+                device.product.clone_from(&interface.product);
             }
         } else {
             let has_raw_hid = interface.is_raw_hid();
@@ -194,6 +196,21 @@ mod tests {
         let devices = aggregate_hid_interfaces(interfaces);
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].manufacturer, "Acme");
+        assert_eq!(devices[0].interface_count, 2);
+    }
+
+    #[test]
+    fn merges_same_vid_pid_interfaces_and_backfills_blank_product() {
+        let interfaces = vec![
+            interface(0x3434, 0x0A11, "", "", 0x0001, 0x0006),
+            interface(0x3434, 0x0A11, "Keychron", "Keychron Q11", 0xFF60, 0x0061),
+        ];
+
+        let devices = aggregate_hid_interfaces(interfaces);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].manufacturer, "Keychron");
+        assert_eq!(devices[0].product, "Keychron Q11");
+        assert!(devices[0].has_raw_hid);
         assert_eq!(devices[0].interface_count, 2);
     }
 

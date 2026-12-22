@@ -570,11 +570,9 @@ fn attach_matching_devices(
         match thread::Builder::new()
             .name(format!("key-companion-hid-{device_id}"))
             .spawn(move || {
-                reader_loop(&device, &device_id, &product, &reader_sink, &reader_signal);
+                let exit = reader_loop(&device, &device_id, &product, &reader_sink, &reader_signal);
                 reader_alive.store(false, Ordering::Release);
-                // Wake the supervisor promptly so the disconnected interface is
-                // reaped and status updates even if Windows delays `WM_DEVICECHANGE`.
-                reader_signal.request_rescan();
+                apply_reader_exit(exit, &reader_signal);
             }) {
             Ok(handle) => {
                 readers.insert(
@@ -618,6 +616,34 @@ fn snapshot_status(readers: &HashMap<CString, ReaderEntry>, errors: Vec<String>)
     }
 }
 
+/// Why a per-device reader thread exited its read loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReaderExit {
+    /// Shutdown was signalled through [`SupervisorSignal`].
+    Stopped,
+    /// The HID read failed (device unplugged, suspended, or invalidated).
+    DeviceDisconnected,
+    /// The downstream event receiver was dropped.
+    SinkClosed,
+}
+
+/// Applies the supervisor action corresponding to a reader's exit reason.
+fn apply_reader_exit(exit: ReaderExit, signal: &SupervisorSignal) {
+    match exit {
+        ReaderExit::DeviceDisconnected => {
+            // Wake the supervisor promptly so the disconnected interface is
+            // reaped and status updates even if Windows delays hotplug events.
+            signal.request_rescan();
+        }
+        ReaderExit::SinkClosed => {
+            // The event receiver is gone; shut down the supervisor cleanly
+            // instead of reopening the same interface in a loop.
+            signal.stop();
+        }
+        ReaderExit::Stopped => {}
+    }
+}
+
 /// Blocking read loop for one open QMK Raw HID interface.
 fn reader_loop(
     device: &HidDevice,
@@ -625,7 +651,7 @@ fn reader_loop(
     product: &str,
     sink: &EventSink,
     signal: &SupervisorSignal,
-) {
+) -> ReaderExit {
     let mut buffer = [0_u8; REPORT_SIZE + 1];
     while !signal.is_stopped() {
         match device.read_timeout(&mut buffer, READ_TIMEOUT_MS) {
@@ -638,7 +664,7 @@ fn reader_loop(
                         if let Some(event) = decoded
                             && sender.send(event).is_err()
                         {
-                            break;
+                            return ReaderExit::SinkClosed;
                         }
                     }
                     EventSink::Packets(sender) => {
@@ -649,7 +675,7 @@ fn reader_loop(
                             event: decoded,
                         };
                         if sender.send(packet).is_err() {
-                            break;
+                            return ReaderExit::SinkClosed;
                         }
                     }
                 }
@@ -657,10 +683,11 @@ fn reader_loop(
             Err(_) => {
                 // Device was unplugged, suspended, or invalidated; exit so the
                 // supervisor can reap and re-open it when it comes back.
-                break;
+                return ReaderExit::DeviceDisconnected;
             }
         }
     }
+    ReaderExit::Stopped
 }
 
 /// Removes and joins any reader thread whose device disconnected.
@@ -694,7 +721,8 @@ mod tests {
     use key_companion_core::model::{HidDeviceId, HidDeviceInfo};
 
     use super::{
-        SupervisorSignal, WaitOutcome, device_matches_filter, matching_raw_hid_device_count,
+        ReaderExit, SupervisorSignal, WaitOutcome, apply_reader_exit, device_matches_filter,
+        matching_raw_hid_device_count,
     };
 
     fn hid_info(vendor_id: u16, product_id: u16, has_raw_hid: bool) -> HidDeviceInfo {
@@ -772,5 +800,18 @@ mod tests {
             WaitOutcome::Shutdown
         );
         assert!(signal.debounce_wait(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn reader_exit_requests_rescan_on_disconnect_and_stops_on_closed_sink() {
+        let disconnect_signal = SupervisorSignal::new();
+        apply_reader_exit(ReaderExit::DeviceDisconnected, &disconnect_signal);
+        assert!(!disconnect_signal.is_stopped());
+        assert_eq!(disconnect_signal.wait_for_rescan(None), WaitOutcome::Rescan);
+
+        let closed_signal = SupervisorSignal::new();
+        apply_reader_exit(ReaderExit::SinkClosed, &closed_signal);
+        assert!(closed_signal.is_stopped());
+        assert_eq!(closed_signal.wait_for_rescan(None), WaitOutcome::Shutdown);
     }
 }

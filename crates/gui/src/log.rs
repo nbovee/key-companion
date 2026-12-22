@@ -29,7 +29,11 @@ pub(crate) fn log_path_for(config_path: &Path) -> PathBuf {
 
 /// Initializes file logging and installs a panic hook so crashes in windowed
 /// release builds are captured on disk.
-pub(crate) fn init(config_path: &Path) -> PathBuf {
+///
+/// Only truncates an oversized log file when `allow_truncate` is `true` (i.e.
+/// for the primary single-instance owner, so a concurrent instance cannot
+/// wipe an active log).
+pub(crate) fn init(config_path: &Path, allow_truncate: bool) -> PathBuf {
     let path = log_path_for(config_path);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -38,7 +42,8 @@ pub(crate) fn init(config_path: &Path) -> PathBuf {
     }
 
     // Rotate/truncate on startup if the log grew beyond `MAX_LOG_BYTES`.
-    if let Ok(meta) = fs::metadata(&path)
+    if allow_truncate
+        && let Ok(meta) = fs::metadata(&path)
         && meta.len() > MAX_LOG_BYTES
     {
         let _ = fs::write(&path, b"");

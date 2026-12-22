@@ -254,13 +254,17 @@ impl ActiveInput {
 }
 
 /// The worker's owned state. Constructed on the worker thread only.
+///
+/// Field drop order is load-bearing for panic unwind safety: `input` stops
+/// first, then `watcher` unregisters COM callbacks while the COM apartment
+/// owned by `engine` is still alive, and `engine` drops last.
 struct Worker {
     config: AppConfig,
     config_path: PathBuf,
-    engine: Option<Engine<WasapiBackend>>,
-    watcher: Option<AudioWatcher>,
-    pending_audio: Arc<PendingAudioChanges>,
     input: Option<ActiveInput>,
+    watcher: Option<AudioWatcher>,
+    engine: Option<Engine<WasapiBackend>>,
+    pending_audio: Arc<PendingAudioChanges>,
     knob_tx: mpsc::Sender<KnobEvent>,
     self_tx: Sender<WorkerMessage>,
     out: Sender<RuntimeEvent>,
@@ -579,7 +583,8 @@ impl Worker {
 
     fn apply_config(&mut self, config: AppConfig) {
         if let Err(error) = config.validate() {
-            self.warn(format!("The configuration was rejected: {error}"));
+            self.record_warning(format!("The configuration was rejected: {error}"));
+            self.emit_config_state();
             return;
         }
 
@@ -590,7 +595,8 @@ impl Worker {
             Some(engine) => match engine.apply_config(config.clone()) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
-                    self.warn(format!("The configuration could not be applied: {error}"));
+                    self.record_warning(format!("The configuration could not be applied: {error}"));
+                    self.emit_config_state();
                     return;
                 }
             },
@@ -606,14 +612,22 @@ impl Worker {
         }
 
         if let Err(error) = self.config.save_to_path(&self.config_path) {
-            self.warn(format!(
+            self.record_warning(format!(
                 "The configuration was applied but could not be saved: {error}"
             ));
         }
 
         self.snapshot = applied;
         self.recompute_state();
+        self.emit_config_state();
+    }
 
+    fn record_warning(&mut self, message: String) {
+        log::log_line("WARN", &message);
+        self.warning = Some(message);
+    }
+
+    fn emit_config_state(&self) {
         let _ = self.out.send_blocking(RuntimeEvent::Config {
             config: self.config.clone(),
             snapshot: self.snapshot.clone(),
