@@ -287,9 +287,16 @@ impl AppState {
         });
     }
 
-    /// Links a mix ceiling to another volume knob.
-    pub(crate) fn choose_ceiling_linked(&mut self, knob: KnobId, cx: &mut Context<Self>) {
-        self.edit_config(cx, |config| set_ceiling_linked_in_config(config, knob));
+    /// Links a mix ceiling to a specific volume knob.
+    pub(crate) fn choose_ceiling_linked_knob(
+        &mut self,
+        knob: KnobId,
+        master: KnobId,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_config(cx, |config| {
+            set_ceiling_linked_knob_in_config(config, knob, master)
+        });
     }
 
     /// Switches a mix ceiling to a fixed percentage.
@@ -544,30 +551,32 @@ pub(crate) fn set_mix_target_in_config(
     true
 }
 
-/// Links the mix ceiling to another volume knob.
-pub(crate) fn set_ceiling_linked_in_config(config: &mut AppConfig, knob: KnobId) -> bool {
-    if let Some(KnobRole::DeviceMix {
-        ceiling: MixCeiling::Knob { knob: master },
-        ..
-    }) = knob_config(config, knob).map(|entry| &entry.role)
-        && *master != knob
-        && config
-            .knobs
-            .iter()
-            .any(|entry| entry.id == *master && matches!(&entry.role, KnobRole::Volume { .. }))
+/// Links the mix ceiling to a specific volume knob.
+pub(crate) fn set_ceiling_linked_knob_in_config(
+    config: &mut AppConfig,
+    knob: KnobId,
+    master: KnobId,
+) -> bool {
+    if master == knob
+        || !knob_config(config, master)
+            .is_some_and(|entry| matches!(entry.role, KnobRole::Volume { .. }))
     {
         return false;
     }
-
-    let Some(master) = config
-        .knobs
-        .iter()
-        .find(|entry| entry.id != knob && matches!(&entry.role, KnobRole::Volume { .. }))
-        .map(|entry| entry.id)
-    else {
-        return false;
-    };
     set_ceiling_in_config(config, knob, MixCeiling::Knob { knob: master })
+}
+
+/// Returns every other knob currently configured as a volume knob, in desk order.
+#[must_use]
+pub(crate) fn volume_knob_candidates(config: &AppConfig, exclude: KnobId) -> Vec<KnobId> {
+    KnobId::ALL
+        .into_iter()
+        .filter(|&id| {
+            id != exclude
+                && knob_config(config, id)
+                    .is_some_and(|entry| matches!(entry.role, KnobRole::Volume { .. }))
+        })
+        .collect()
 }
 
 /// Switches the mix ceiling to a fixed percentage.
@@ -625,6 +634,7 @@ pub(crate) fn adjust_fixed_ceiling_in_config(
 }
 
 /// Returns the linked master knob for a device mix, if any.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn linked_master(config: &AppConfig, knob: KnobId) -> Option<KnobId> {
     match knob_config(config, knob).map(|entry| &entry.role) {
@@ -869,9 +879,10 @@ mod tests {
 
     use super::{
         DeviceOption, InputBackendChoice, KeySlot, MixSide, RoleChoice, device_options,
-        is_hid_selected, linked_master, role_choice, set_input_backend_in_config,
-        set_key_in_config, set_mix_target_in_config, set_role_in_config, set_step_in_config,
-        target_label, toggle_hid_in_config,
+        is_hid_selected, linked_master, role_choice, set_ceiling_fixed_in_config,
+        set_ceiling_linked_knob_in_config, set_input_backend_in_config, set_key_in_config,
+        set_mix_target_in_config, set_role_in_config, set_step_in_config, target_label,
+        toggle_hid_in_config, volume_knob_candidates,
     };
 
     #[test]
@@ -1097,5 +1108,23 @@ mod tests {
             config.input,
             key_companion_core::config::InputConfig::default_keyboard_hook()
         );
+    }
+
+    #[test]
+    fn ceiling_switches_between_fixed_and_any_volume_knob() {
+        let mut config = AppConfig::default();
+        assert!(set_ceiling_fixed_in_config(&mut config, KnobId::Q11Right));
+        assert_eq!(linked_master(&config, KnobId::Q11Right), None);
+        assert_eq!(
+            volume_knob_candidates(&config, KnobId::Q11Right),
+            vec![KnobId::Q11Left, KnobId::Q0]
+        );
+
+        assert!(set_ceiling_linked_knob_in_config(
+            &mut config,
+            KnobId::Q11Right,
+            KnobId::Q0
+        ));
+        assert_eq!(linked_master(&config, KnobId::Q11Right), Some(KnobId::Q0));
     }
 }

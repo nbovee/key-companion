@@ -21,7 +21,7 @@
 
 use key_companion_core::audio::AudioBackend;
 use key_companion_core::error::{Error, Result};
-use key_companion_core::model::{AudioDeviceInfo, EndpointTarget, Volume};
+use key_companion_core::model::{AudioDeviceInfo, DeviceId, EndpointTarget, Volume};
 
 /// Notifications emitted by Windows Core Audio when endpoints or levels change
 /// outside `key-companion`.
@@ -111,6 +111,10 @@ impl AudioBackend for WasapiBackend {
 
     fn set_mute(&self, target: &EndpointTarget, muted: bool) -> Result<()> {
         ffi::set_mute(target, muted)
+    }
+
+    fn resolve_id(&self, target: &EndpointTarget) -> Result<Option<DeviceId>> {
+        ffi::resolve_id(target)
     }
 }
 
@@ -499,6 +503,19 @@ mod ffi {
                 let device = resolve_device_by_name(&devices, name)?;
                 device_by_id(&enumerator, device.id.as_str())
             }
+        }
+    }
+
+    /// Resolves any [`EndpointTarget`] to its canonical endpoint id, or `None`
+    /// when the target does not currently point to an active device.
+    pub(super) fn resolve_id(target: &EndpointTarget) -> Result<Option<DeviceId>> {
+        if let EndpointTarget::ById { id } = target {
+            return Ok(Some(id.clone()));
+        }
+        match resolve_device(target) {
+            Ok(device) => Ok(Some(DeviceId::new(device_id(&device)?)?)),
+            Err(Error::DeviceNotFound(_)) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 

@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::error::Result;
-use crate::model::{AudioDeviceInfo, EndpointTarget, Volume};
+use crate::model::{AudioDeviceInfo, DeviceId, EndpointTarget, Volume};
 
 /// Control surface for audio endpoints.
 ///
@@ -33,6 +33,12 @@ pub trait AudioBackend {
 
     /// Writes the mute state of an endpoint.
     fn set_mute(&self, target: &EndpointTarget, muted: bool) -> Result<()>;
+
+    /// Resolves a target to its physical endpoint id, when available.
+    fn resolve_id(&self, target: &EndpointTarget) -> Result<Option<DeviceId>> {
+        let _ = target;
+        Ok(None)
+    }
 }
 
 /// Deterministic in-memory [`AudioBackend`] for tests and examples.
@@ -67,12 +73,57 @@ impl MockAudioBackend {
 
     /// Seeds the initial volume for a target.
     pub fn set_initial_volume(&self, target: &EndpointTarget, volume: Volume) {
-        self.volumes.borrow_mut().insert(target_key(target), volume);
+        self.volumes
+            .borrow_mut()
+            .insert(self.storage_key(target), volume);
     }
 
     /// Seeds the initial mute state for a target.
     pub fn set_initial_mute(&self, target: &EndpointTarget, muted: bool) {
-        self.mutes.borrow_mut().insert(target_key(target), muted);
+        self.mutes
+            .borrow_mut()
+            .insert(self.storage_key(target), muted);
+    }
+
+    fn resolve_device_id(&self, target: &EndpointTarget) -> Option<DeviceId> {
+        use crate::model::DeviceDirection;
+
+        if self.devices.is_empty() {
+            return None;
+        }
+        match target {
+            EndpointTarget::DefaultRender => self
+                .devices
+                .iter()
+                .find(|d| d.direction == DeviceDirection::Render && d.is_default)
+                .map(|d| d.id.clone()),
+            EndpointTarget::DefaultCapture => self
+                .devices
+                .iter()
+                .find(|d| d.direction == DeviceDirection::Capture && d.is_default)
+                .map(|d| d.id.clone()),
+            EndpointTarget::DefaultCommunicationsRender => self
+                .devices
+                .iter()
+                .find(|d| d.direction == DeviceDirection::Render && d.is_default_communications)
+                .map(|d| d.id.clone()),
+            EndpointTarget::DefaultCommunicationsCapture => self
+                .devices
+                .iter()
+                .find(|d| d.direction == DeviceDirection::Capture && d.is_default_communications)
+                .map(|d| d.id.clone()),
+            EndpointTarget::ById { id } => Some(id.clone()),
+            EndpointTarget::ByName { name } => self
+                .devices
+                .iter()
+                .find(|d| d.name.eq_ignore_ascii_case(name.trim()))
+                .map(|d| d.id.clone()),
+        }
+    }
+
+    fn storage_key(&self, target: &EndpointTarget) -> String {
+        self.resolve_device_id(target)
+            .map_or_else(|| target_key(target), |id| format!("id:{}", id.as_str()))
     }
 }
 
@@ -86,13 +137,15 @@ impl AudioBackend for MockAudioBackend {
         Ok(self
             .volumes
             .borrow()
-            .get(&target_key(target))
+            .get(&self.storage_key(target))
             .copied()
             .unwrap_or(Volume::MAX))
     }
 
     fn set_volume(&self, target: &EndpointTarget, volume: Volume) -> Result<()> {
-        self.volumes.borrow_mut().insert(target_key(target), volume);
+        self.volumes
+            .borrow_mut()
+            .insert(self.storage_key(target), volume);
         Ok(())
     }
 
@@ -100,14 +153,20 @@ impl AudioBackend for MockAudioBackend {
         Ok(self
             .mutes
             .borrow()
-            .get(&target_key(target))
+            .get(&self.storage_key(target))
             .copied()
             .unwrap_or(false))
     }
 
     fn set_mute(&self, target: &EndpointTarget, muted: bool) -> Result<()> {
-        self.mutes.borrow_mut().insert(target_key(target), muted);
+        self.mutes
+            .borrow_mut()
+            .insert(self.storage_key(target), muted);
         Ok(())
+    }
+
+    fn resolve_id(&self, target: &EndpointTarget) -> Result<Option<DeviceId>> {
+        Ok(self.resolve_device_id(target))
     }
 }
 

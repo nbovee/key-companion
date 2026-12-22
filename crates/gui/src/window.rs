@@ -23,7 +23,7 @@ use key_companion_win::matching_raw_hid_device_count;
 use crate::state::{
     AppState, InputBackendChoice, KeySlot, MixSide, PickerKey, RoleChoice, STEP_CHOICES,
     all_function_keys, device_options, is_hid_open, is_hid_selected, is_knob_active, key_for,
-    knob_config, linked_master, role_choice, step_label, target_label,
+    knob_config, role_choice, step_label, target_label, volume_knob_candidates,
 };
 
 const BG: u32 = 0x14161c;
@@ -420,24 +420,31 @@ fn volume_controls(state: &AppState, entity: &Entity<AppState>, knob: KnobId) ->
                 .items_center()
                 .gap_2()
                 .child(
-                    action_button("vol-minus", "−", false).on_click(move |_, _, cx| {
-                        minus.update(cx, |state, _| state.nudge_volume(knob, -1.0));
-                    }),
-                )
-                .child(
-                    action_button("vol-plus", "+", false).on_click(move |_, _, cx| {
-                        plus.update(cx, |state, _| state.nudge_volume(knob, 1.0));
-                    }),
-                )
-                .child(
-                    pill("vol-mute", if muted { "Unmute" } else { "Mute" }, muted).on_click(
+                    action_button(format!("vol-minus-{knob:?}"), "−", false).on_click(
                         move |_, _, cx| {
-                            mute.update(cx, |state, cx| {
-                                state.toggle_mute(knob);
-                                cx.notify();
-                            });
+                            minus.update(cx, |state, _| state.nudge_volume(knob, -1.0));
                         },
                     ),
+                )
+                .child(
+                    action_button(format!("vol-plus-{knob:?}"), "+", false).on_click(
+                        move |_, _, cx| {
+                            plus.update(cx, |state, _| state.nudge_volume(knob, 1.0));
+                        },
+                    ),
+                )
+                .child(
+                    pill(
+                        format!("vol-mute-{knob:?}"),
+                        if muted { "Unmute" } else { "Mute" },
+                        muted,
+                    )
+                    .on_click(move |_, _, cx| {
+                        mute.update(cx, |state, cx| {
+                            state.toggle_mute(knob);
+                            cx.notify();
+                        });
+                    }),
                 ),
         )
 }
@@ -475,13 +482,13 @@ fn mix_controls(state: &AppState, entity: &Entity<AppState>, knob: KnobId) -> Di
     let reset = entity.clone();
     let mute = entity.clone();
 
-    let master = linked_master(&state.config, knob);
+    let candidates = volume_knob_candidates(&state.config, knob);
     let mut ceiling_div = div()
         .flex()
         .flex_col()
         .gap_2()
         .child(field_label("Mix ceiling"))
-        .child(ceiling_picker(state, entity, knob, *ceiling, master));
+        .child(ceiling_picker(state, entity, knob, *ceiling, &candidates));
     if let MixCeiling::Fixed { volume } = ceiling {
         let dec = entity.clone();
         let inc = entity.clone();
@@ -491,9 +498,11 @@ fn mix_controls(state: &AppState, entity: &Entity<AppState>, knob: KnobId) -> Di
                 .items_center()
                 .gap_2()
                 .child(
-                    action_button("ceiling-minus", "−", false).on_click(move |_, _, cx| {
-                        dec.update(cx, |state, cx| state.adjust_fixed_ceiling(knob, -5, cx));
-                    }),
+                    action_button(format!("ceiling-minus-{knob:?}"), "−", false).on_click(
+                        move |_, _, cx| {
+                            dec.update(cx, |state, cx| state.adjust_fixed_ceiling(knob, -5, cx));
+                        },
+                    ),
                 )
                 .child(
                     div()
@@ -502,9 +511,11 @@ fn mix_controls(state: &AppState, entity: &Entity<AppState>, knob: KnobId) -> Di
                         .child(format!("Ceiling {}%", volume.percent())),
                 )
                 .child(
-                    action_button("ceiling-plus", "+", false).on_click(move |_, _, cx| {
-                        inc.update(cx, |state, cx| state.adjust_fixed_ceiling(knob, 5, cx));
-                    }),
+                    action_button(format!("ceiling-plus-{knob:?}"), "+", false).on_click(
+                        move |_, _, cx| {
+                            inc.update(cx, |state, cx| state.adjust_fixed_ceiling(knob, 5, cx));
+                        },
+                    ),
                 ),
         );
     }
@@ -573,22 +584,37 @@ fn mix_controls(state: &AppState, entity: &Entity<AppState>, knob: KnobId) -> Di
                 .items_center()
                 .gap_2()
                 .child(
-                    action_button("mix-minus", "−", false).on_click(move |_, _, cx| {
-                        minus.update(cx, |state, _| state.nudge_balance(knob, -1.0));
-                    }),
+                    action_button(format!("mix-minus-{knob:?}"), "−", false).on_click(
+                        move |_, _, cx| {
+                            minus.update(cx, |state, _| state.nudge_balance(knob, -1.0));
+                        },
+                    ),
                 )
                 .child(
-                    action_button("mix-plus", "+", false).on_click(move |_, _, cx| {
-                        plus.update(cx, |state, _| state.nudge_balance(knob, 1.0));
-                    }),
+                    action_button(format!("mix-plus-{knob:?}"), "+", false).on_click(
+                        move |_, _, cx| {
+                            plus.update(cx, |state, _| state.nudge_balance(knob, 1.0));
+                        },
+                    ),
                 )
                 .child(
-                    pill("mix-reset", "Reset Mix", false).on_click(move |_, _, cx| {
-                        reset.update(cx, |state, _| state.reset_mix(knob));
-                    }),
+                    pill(format!("mix-reset-{knob:?}"), "Reset Mix", false).on_click(
+                        move |_, _, cx| {
+                            reset.update(cx, |state, _| state.reset_mix(knob));
+                        },
+                    ),
                 )
                 .child(
-                    pill("mix-mute", "Mute", state.is_muted(knob)).on_click(move |_, _, cx| {
+                    pill(
+                        format!("mix-mute-{knob:?}"),
+                        if state.is_muted(knob) {
+                            "Unmute"
+                        } else {
+                            "Mute"
+                        },
+                        state.is_muted(knob),
+                    )
+                    .on_click(move |_, _, cx| {
                         mute.update(cx, |state, _| state.toggle_mute(knob));
                     }),
                 ),
@@ -774,7 +800,7 @@ fn ceiling_picker(
     entity: &Entity<AppState>,
     knob: KnobId,
     ceiling: MixCeiling,
-    master: Option<KnobId>,
+    candidates: &[KnobId],
 ) -> Div {
     let picker = PickerKey::Ceiling(knob);
     let open = state.open_picker == Some(picker);
@@ -811,16 +837,18 @@ fn ceiling_picker(
             .border_color(rgb(BORDER))
             .child(fixed_row);
 
-        if let Some(master) = master {
+        for &candidate in candidates {
             let linked_entity = entity.clone();
             list = list.child(
                 option_row(
-                    format!("picker-{picker:?}-linked"),
-                    format!("Linked Knob ({master})"),
-                    matches!(ceiling, MixCeiling::Knob { .. }),
+                    format!("picker-{picker:?}-linked-{candidate:?}"),
+                    format!("Linked Knob ({candidate})"),
+                    matches!(ceiling, MixCeiling::Knob { knob: master } if master == candidate),
                 )
                 .on_click(move |_, _, cx| {
-                    linked_entity.update(cx, |state, cx| state.choose_ceiling_linked(knob, cx));
+                    linked_entity.update(cx, |state, cx| {
+                        state.choose_ceiling_linked_knob(knob, candidate, cx);
+                    });
                 }),
             );
         }
@@ -1279,9 +1307,9 @@ fn card() -> Div {
 }
 
 /// A neutral action button.
-fn action_button(id: &str, label: &str, accent: bool) -> Stateful<Div> {
+fn action_button(id: impl Into<ElementId>, label: &str, accent: bool) -> Stateful<Div> {
     let mut button = div()
-        .id(id.to_owned())
+        .id(id)
         .flex()
         .items_center()
         .justify_center()
