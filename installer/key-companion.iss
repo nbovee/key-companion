@@ -3,10 +3,10 @@
 ; Build the installer with:
 ;   pwsh -File scripts\build-installer.ps1
 ; Or directly after `cargo build --release --workspace`:
-;   ISCC.exe /DMyAppVersion=0.1.1 installer\key-companion.iss
+;   ISCC.exe /DMyAppVersion=0.1.2 installer\key-companion.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.1"
+  #define MyAppVersion "0.1.2"
 #endif
 
 #define MyAppName "Key Companion"
