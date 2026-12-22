@@ -22,10 +22,24 @@ use gpui_kit::{App, AppContext as _, QuitMode};
 use key_companion_core::config::{AppConfig, default_config_path};
 use key_companion_win::{SingleInstanceOutcome, acquire_single_instance, is_autostart_enabled};
 
+use crate::log::Level;
 use crate::runtime::{RuntimeEvent, RuntimeHandle};
 use crate::state::AppState;
 use crate::tray::TrayCommand;
 use crate::window::open_main_window;
+
+/// Bundled startup dependencies handed into the GPUI `App` callback.
+struct LaunchContext {
+    config: AppConfig,
+    config_path: PathBuf,
+    log_path: PathBuf,
+    autostart: bool,
+    warning: Option<String>,
+    runtime: RuntimeHandle,
+    events: Receiver<RuntimeEvent>,
+    tray_events: Receiver<TrayCommand>,
+    open_on_start: bool,
+}
 
 /// Parsed command-line options.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -86,10 +100,10 @@ fn main() -> ExitCode {
         !cli.allow_multiple && instance_guard.is_some(),
     );
     if let Some(message) = &warning {
-        log::log_line("WARN", message);
+        log::log_line(Level::Warn, message);
     }
     if let Some(message) = instance_warning {
-        log::log_line("WARN", &message);
+        log::log_line(Level::Warn, &message);
         if warning.is_none() {
             warning = Some(message);
         }
@@ -98,7 +112,10 @@ fn main() -> ExitCode {
     let autostart = match is_autostart_enabled() {
         Ok(enabled) => enabled,
         Err(error) => {
-            log::log_line("WARN", &format!("could not read autostart state: {error}"));
+            log::log_line(
+                Level::Warn,
+                &format!("could not read autostart state: {error}"),
+            );
             false
         }
     };
@@ -117,51 +134,50 @@ fn main() -> ExitCode {
         // Release builds use `windows_subsystem = "windows"`, so there may be no
         // console to attach to. Tray *Quit* remains available in that case.
         log::log_line(
-            "WARN",
+            Level::Warn,
             &format!("could not install Ctrl+C handler: {error}"),
         );
     }
 
+    let launch = LaunchContext {
+        config,
+        config_path,
+        log_path,
+        autostart,
+        warning,
+        runtime,
+        events,
+        tray_events: tray_rx,
+        open_on_start: cli.open,
+    };
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx| {
-            setup(
-                cx,
-                config,
-                config_path,
-                log_path,
-                autostart,
-                warning,
-                runtime,
-                events,
-                tray_rx,
-                cli.open,
-            );
-        });
+        .run(move |cx| setup(cx, launch));
 
     tray::clear_event_handlers();
     shutdown.shutdown();
     drop(instance_guard);
-    log::log_line("INFO", "key-companion-gui exited cleanly");
+    log::log_line(Level::Info, "key-companion-gui exited cleanly");
     ExitCode::SUCCESS
 }
 
 /// Wires state, trays, the runtime event loop, and the window.
-#[allow(clippy::too_many_arguments)]
-fn setup(
-    cx: &mut App,
-    config: AppConfig,
-    config_path: PathBuf,
-    log_path: PathBuf,
-    autostart: bool,
-    warning: Option<String>,
-    runtime: RuntimeHandle,
-    events: Receiver<RuntimeEvent>,
-    tray_events: Receiver<TrayCommand>,
-    open_on_start: bool,
-) {
+fn setup(cx: &mut App, launch: LaunchContext) {
     gpui_kit::init(cx);
+
+    let LaunchContext {
+        config,
+        config_path,
+        log_path,
+        autostart,
+        warning,
+        runtime,
+        events,
+        tray_events,
+        open_on_start,
+    } = launch;
 
     let entity = cx
         .new(move |_cx| AppState::new(config, config_path, log_path, autostart, runtime, warning));
@@ -176,9 +192,11 @@ fn setup(
                     let message =
                         "The system tray could not be created. The settings window stays open instead."
                             .to_owned();
-                    log::log_line("WARN", &message);
+                    log::log_line(Level::Warn, &message);
                     event_state.update(cx, |state, cx| {
-                        state.warning = Some(message);
+                        if state.warning.is_none() {
+                            state.warning = Some(message);
+                        }
                         cx.notify();
                     });
                     open_main_window(&event_state, cx);
@@ -253,6 +271,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
                 let Some(value) = args.next() else {
                     return Err("`--config` requires a path".to_owned());
                 };
+                if value.is_empty() {
+                    return Err("`--config` requires a path".to_owned());
+                }
                 cli.config = Some(PathBuf::from(value));
             }
             other if other.starts_with("--config=") => {
@@ -316,6 +337,8 @@ mod tests {
     #[test]
     fn rejects_missing_config_value_and_unknown_flags() {
         assert!(parse(&["--config"]).is_err());
+        assert!(parse(&["--config", ""]).is_err());
+        assert!(parse(&["--config="]).is_err());
         assert!(parse(&["--nope"]).is_err());
     }
 

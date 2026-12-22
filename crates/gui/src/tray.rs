@@ -20,10 +20,14 @@ use std::sync::Arc;
 
 use key_companion_core::config::{AppConfig, KnobRole};
 use key_companion_core::engine::{EngineSnapshot, KnobState};
-use key_companion_core::model::{AudioDeviceInfo, DeviceDirection, KnobId};
+use key_companion_core::model::{
+    AudioDeviceInfo, BalanceSide, DeviceDirection, EndpointTarget, KnobId,
+};
 use key_companion_core::tray_render::{TRAY_ICON_SIZE, render_knob_icon};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+use crate::log::{self, Level};
 
 /// Commands delivered from the native tray (or `Ctrl+C`) to the GPUI loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,7 +156,7 @@ impl MenuModel {
         let active = KnobId::ALL
             .iter()
             .filter_map(|knob| {
-                let entry = config.knobs.iter().find(|entry| entry.id == *knob)?;
+                let entry = config.knob(*knob)?;
                 let is_mix = matches!(&entry.role, KnobRole::DeviceMix { .. });
                 match &entry.role {
                     KnobRole::Unassigned => None,
@@ -233,12 +237,12 @@ impl TrayManager {
                 let mut slot = self.slots.remove(index);
                 if slot.last_key != key {
                     match icon_for(key.0, target, key.1) {
-                        Ok(icon) => {
-                            if let Err(error) = slot.tray.set_icon(Some(icon)) {
+                        Ok(icon) => match slot.tray.set_icon(Some(icon)) {
+                            Ok(()) => slot.last_key = key,
+                            Err(error) => {
                                 warning = Some(format!("Tray icon update failed: {error}"));
                             }
-                            slot.last_key = key;
-                        }
+                        },
                         Err(error) => warning = Some(error),
                     }
                 }
@@ -306,9 +310,7 @@ pub(crate) fn desired_targets(config: &AppConfig) -> Vec<TrayTarget> {
         .iter()
         .filter(|knob| {
             config
-                .knobs
-                .iter()
-                .find(|entry| entry.id == **knob)
+                .knob(**knob)
                 .is_some_and(|entry| !matches!(entry.role, KnobRole::Unassigned))
         })
         .map(|knob| TrayTarget::Knob(*knob))
@@ -347,30 +349,47 @@ pub(crate) fn knob_direction(
     devices: &[AudioDeviceInfo],
     knob: KnobId,
 ) -> Option<DeviceDirection> {
-    let role = &config.knobs.iter().find(|entry| entry.id == knob)?.role;
+    let role = &config.knob(knob)?.role;
     let target = match role {
         KnobRole::Volume { target, .. } => target,
         KnobRole::DeviceMix { .. } | KnobRole::Unassigned => return None,
     };
 
     match target {
-        key_companion_core::model::EndpointTarget::DefaultRender
-        | key_companion_core::model::EndpointTarget::DefaultCommunicationsRender => {
+        EndpointTarget::DefaultRender | EndpointTarget::DefaultCommunicationsRender => {
             Some(DeviceDirection::Render)
         }
-        key_companion_core::model::EndpointTarget::DefaultCapture
-        | key_companion_core::model::EndpointTarget::DefaultCommunicationsCapture => {
+        EndpointTarget::DefaultCapture | EndpointTarget::DefaultCommunicationsCapture => {
             Some(DeviceDirection::Capture)
         }
-        key_companion_core::model::EndpointTarget::ById { id } => devices
+        EndpointTarget::ById { id } => devices
             .iter()
             .find(|device| device.id == *id)
             .map(|device| device.direction),
-        key_companion_core::model::EndpointTarget::ByName { name } => devices
-            .iter()
-            .find(|device| device.name == *name)
-            .map(|device| device.direction),
+        EndpointTarget::ByName { name } => resolve_direction_by_name(devices, name),
     }
+}
+
+/// Resolves a `ByName` endpoint's direction using the same trimmed,
+/// case-insensitive exact-then-substring matching rules as WASAPI.
+fn resolve_direction_by_name(devices: &[AudioDeviceInfo], query: &str) -> Option<DeviceDirection> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+
+    let mut exact = devices
+        .iter()
+        .filter(|device| device.name.trim().to_lowercase() == needle);
+    if let Some(first) = exact.next() {
+        return exact.next().is_none().then_some(first.direction);
+    }
+
+    let mut partial = devices
+        .iter()
+        .filter(|device| device.name.to_lowercase().contains(&needle));
+    let first = partial.next()?;
+    partial.next().is_none().then_some(first.direction)
 }
 
 /// Renders one 32×32 RGBA tray icon.
@@ -408,13 +427,10 @@ pub(crate) fn tooltip_for(
                 left_gain,
                 right_gain,
             }) => {
-                let side = balance.as_f32();
-                let marker = if side < -0.005 {
-                    ", left"
-                } else if side > 0.005 {
-                    ", right"
-                } else {
-                    ""
+                let marker = match balance.side() {
+                    BalanceSide::Left => ", left",
+                    BalanceSide::Right => ", right",
+                    BalanceSide::Center => "",
                 };
                 format!(
                     "Key Companion — {knob}: L {}% / R {}%{marker}",
@@ -425,9 +441,7 @@ pub(crate) fn tooltip_for(
             Some(KnobState::Unassigned) => format!("Key Companion — {knob}: unassigned"),
             None => {
                 let assigned = config
-                    .knobs
-                    .iter()
-                    .find(|entry| entry.id == knob)
+                    .knob(knob)
                     .is_some_and(|entry| !matches!(entry.role, KnobRole::Unassigned));
                 if assigned {
                     format!("Key Companion — {knob}: loading...")
@@ -443,39 +457,52 @@ pub(crate) fn tooltip_for(
 #[must_use]
 pub(crate) fn build_menu(model: &MenuModel) -> Menu {
     let menu = Menu::new();
-    let _ = menu.append(&MenuItem::with_id("open", "Open Key Companion", true, None));
-    let _ = menu.append(&PredefinedMenuItem::separator());
+    append_menu_item(
+        &menu,
+        &MenuItem::with_id("open", "Open Key Companion", true, None),
+    );
+    append_menu_item(&menu, &PredefinedMenuItem::separator());
 
     if model.active.is_empty() {
-        let _ = menu.append(&MenuItem::with_id("none", "No knobs assigned", false, None));
+        append_menu_item(
+            &menu,
+            &MenuItem::with_id("none", "No knobs assigned", false, None),
+        );
     }
 
     for entry in &model.active {
         let label = entry.knob.to_string();
         if entry.is_mix {
             let id = format!("reset:{}", knob_tag(entry.knob));
-            let _ = menu.append(&MenuItem::with_id(
-                id,
-                format!("{label}: Reset Mix"),
-                true,
-                None,
-            ));
+            append_menu_item(
+                &menu,
+                &MenuItem::with_id(id, format!("{label}: Reset Mix"), true, None),
+            );
         }
         let id = format!("mute:{}", knob_tag(entry.knob));
-        let _ = menu.append(&CheckMenuItem::with_id(
-            id,
-            format!("{label}: Mute"),
-            true,
-            entry.muted,
-            None,
-        ));
+        append_menu_item(
+            &menu,
+            &CheckMenuItem::with_id(id, format!("{label}: Mute"), true, entry.muted, None),
+        );
     }
 
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&MenuItem::with_id("refresh", "Refresh Devices", true, None));
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&MenuItem::with_id("quit", "Quit", true, None));
+    append_menu_item(&menu, &PredefinedMenuItem::separator());
+    append_menu_item(
+        &menu,
+        &MenuItem::with_id("refresh", "Refresh Devices", true, None),
+    );
+    append_menu_item(&menu, &PredefinedMenuItem::separator());
+    append_menu_item(&menu, &MenuItem::with_id("quit", "Quit", true, None));
     menu
+}
+
+fn append_menu_item(menu: &Menu, item: &dyn IsMenuItem) {
+    if let Err(error) = menu.append(item) {
+        log::log_line(
+            Level::Warn,
+            &format!("failed to append tray menu item: {error}"),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -484,9 +511,14 @@ mod tests {
 
     use key_companion_core::config::{AppConfig, KnobRole};
     use key_companion_core::engine::{EngineSnapshot, KnobState};
-    use key_companion_core::model::{Balance, KnobId, Volume};
+    use key_companion_core::model::{
+        AudioDeviceInfo, Balance, DeviceDirection, DeviceId, EndpointTarget, KnobId, Volume,
+    };
 
-    use super::{MenuModel, TrayCommand, TrayTarget, desired_targets, parse_menu_id, tooltip_for};
+    use super::{
+        MenuModel, TrayCommand, TrayTarget, desired_targets, knob_direction, parse_menu_id,
+        tooltip_for,
+    };
 
     fn unassigned_config() -> AppConfig {
         let mut config = AppConfig::default();
@@ -629,5 +661,40 @@ mod tests {
         assert!(!model.active[1].is_mix);
         assert_eq!(model.active[2].knob, KnobId::Q11Right);
         assert!(model.active[2].is_mix);
+    }
+
+    #[test]
+    fn knob_direction_resolves_by_name_case_insensitively_and_partially() {
+        let devices = [
+            AudioDeviceInfo {
+                id: DeviceId::new("mic-1").unwrap(),
+                name: "Microphone (USB Audio)".to_owned(),
+                direction: DeviceDirection::Capture,
+                is_default: true,
+                is_default_communications: false,
+            },
+            AudioDeviceInfo {
+                id: DeviceId::new("spk-1").unwrap(),
+                name: "Speakers (Realtek)".to_owned(),
+                direction: DeviceDirection::Render,
+                is_default: true,
+                is_default_communications: false,
+            },
+        ];
+
+        let mut config = AppConfig::default();
+        if let Some(knob) = config.knob_mut(KnobId::Q0) {
+            knob.role = KnobRole::Volume {
+                target: EndpointTarget::ByName {
+                    name: "  microphone ".to_owned(),
+                },
+                step: 0.02,
+                press_mutes: true,
+            };
+        }
+        assert_eq!(
+            knob_direction(&config, &devices, KnobId::Q0),
+            Some(DeviceDirection::Capture)
+        );
     }
 }

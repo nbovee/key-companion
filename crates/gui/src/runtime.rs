@@ -32,7 +32,7 @@ use key_companion_win::{
     WasapiBackend, list_hid_devices,
 };
 
-use crate::log;
+use crate::log::{self, Level};
 
 /// Commands sent from the UI (or tray actions) to the worker thread.
 #[derive(Debug)]
@@ -121,6 +121,8 @@ pub(crate) enum RuntimeEvent {
     },
     /// A non-fatal problem worth surfacing in the UI.
     Warning(String),
+    /// Clears a previously surfaced warning once the underlying condition resolves.
+    ClearWarning,
 }
 
 /// Cloneable handle used by the UI to talk to the worker.
@@ -196,7 +198,7 @@ pub(crate) fn spawn(
     // thread turns that into the same blocking channel the worker sleeps on.
     let (knob_tx, knob_rx) = mpsc::channel::<KnobEvent>();
     let bridge_tx = commands.clone();
-    let bridge = thread::Builder::new()
+    let bridge = match thread::Builder::new()
         .name("key-companion-input-bridge".to_owned())
         .spawn(move || {
             while let Ok(event) = knob_rx.recv() {
@@ -204,10 +206,20 @@ pub(crate) fn spawn(
                     break;
                 }
             }
-        });
+        }) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            log::log_line(
+                Level::Error,
+                &format!("failed to spawn input bridge thread: {error}"),
+            );
+            None
+        }
+    };
 
     let worker_self_tx = commands.clone();
-    let worker = thread::Builder::new()
+    let worker_events = events_out.clone();
+    let worker = match thread::Builder::new()
         .name("key-companion-runtime".to_owned())
         .spawn(move || {
             let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -217,21 +229,35 @@ pub(crate) fn spawn(
                     initial_warning,
                     knob_tx,
                     worker_self_tx,
-                    events_out.clone(),
+                    worker_events.clone(),
                 )
                 .run(&inbox);
             }));
             if result.is_err() {
                 let message = "The audio worker stopped after an unexpected error.".to_owned();
-                log::log_line("ERROR", &message);
-                let _ = events_out.send_blocking(RuntimeEvent::Warning(message));
+                log::log_line(Level::Error, &message);
+                let _ = worker_events.send_blocking(RuntimeEvent::Warning(message));
             }
-        });
+        }) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            let message = format!("The audio worker thread could not start: {error}");
+            log::log_line(Level::Error, &message);
+            let _ = events_out.send_blocking(RuntimeEvent::Loaded {
+                snapshot: empty_snapshot(),
+                muted: Vec::new(),
+                devices: Vec::new(),
+                hid: Vec::new(),
+                warning: Some(message),
+            });
+            None
+        }
+    };
 
     let handle = RuntimeHandle {
         commands,
-        worker: Arc::new(Mutex::new(worker.ok())),
-        bridge: Arc::new(Mutex::new(bridge.ok())),
+        worker: Arc::new(Mutex::new(worker)),
+        bridge: Arc::new(Mutex::new(bridge)),
     };
     (handle, events_in)
 }
@@ -271,6 +297,7 @@ struct Worker {
     snapshot: EngineSnapshot,
     muted: Vec<(KnobId, bool)>,
     warning: Option<String>,
+    last_raw_hid_error: Option<String>,
 }
 
 impl Worker {
@@ -285,16 +312,17 @@ impl Worker {
         Self {
             config,
             config_path,
-            engine: None,
-            watcher: None,
-            pending_audio: Arc::new(PendingAudioChanges::default()),
             input: None,
+            watcher: None,
+            engine: None,
+            pending_audio: Arc::new(PendingAudioChanges::default()),
             knob_tx,
             self_tx,
             out,
             snapshot: empty_snapshot(),
             muted: Vec::new(),
             warning: initial_warning,
+            last_raw_hid_error: None,
         }
     }
 
@@ -340,34 +368,30 @@ impl Worker {
     fn boot(&mut self) {
         let mut devices = Vec::new();
         match WasapiBackend::new() {
-            Ok(backend) => match backend.list_devices() {
-                Ok(list) => {
-                    devices = list;
-                    match Engine::new(self.config.clone(), backend) {
-                        Ok(engine) => {
-                            self.engine = Some(engine);
-                            self.start_audio_watcher();
-                        }
-                        Err(error) => {
-                            let message = format!(
-                                "The audio engine could not start: {error}. \
-                                 Knobs will not control audio until the configuration is fixed."
-                            );
-                            log::log_line("WARN", &message);
-                            self.warning = Some(message);
-                        }
+            Ok(backend) => {
+                match backend.list_devices() {
+                    Ok(list) => devices = list,
+                    Err(error) => {
+                        self.record_warning(format!(
+                            "Windows audio endpoints could not be listed: {error}."
+                        ));
                     }
                 }
-                Err(error) => {
-                    let message = format!("Windows audio endpoints could not be listed: {error}.");
-                    log::log_line("WARN", &message);
-                    self.warning = Some(message);
+                match Engine::new(self.config.clone(), backend) {
+                    Ok(engine) => {
+                        self.engine = Some(engine);
+                        self.start_audio_watcher();
+                    }
+                    Err(error) => {
+                        self.record_warning(format!(
+                            "The audio engine could not start: {error}. \
+                             Knobs will not control audio until the configuration is fixed."
+                        ));
+                    }
                 }
-            },
+            }
             Err(error) => {
-                let message = format!("Windows audio could not be initialized: {error}.");
-                log::log_line("WARN", &message);
-                self.warning = Some(message);
+                self.record_warning(format!("Windows audio could not be initialized: {error}."));
             }
         }
 
@@ -401,7 +425,7 @@ impl Worker {
             }
             Err(error) => {
                 log::log_line(
-                    "WARN",
+                    Level::Warn,
                     &format!("could not subscribe to Windows audio notifications: {error}"),
                 );
             }
@@ -457,7 +481,7 @@ impl Worker {
                 };
                 match (Box::new(source) as Box<dyn InputSource>).start(self.knob_tx.clone()) {
                     Ok(handle) => {
-                        log::log_line("INFO", "input backend started: keyboard-hook");
+                        log::log_line(Level::Info, "input backend started: keyboard-hook");
                         self.input = Some(ActiveInput::Hook(handle));
                     }
                     Err(error) => {
@@ -474,7 +498,7 @@ impl Worker {
                     .with_status_callback(on_status);
                 match source.start_raw_hid(self.knob_tx.clone()) {
                     Ok(handle) => {
-                        log::log_line("INFO", "input backend started: raw-hid");
+                        log::log_line(Level::Info, "input backend started: raw-hid");
                         self.input = Some(ActiveInput::RawHid(handle));
                     }
                     Err(error) => {
@@ -492,13 +516,19 @@ impl Worker {
             return;
         }
         for error in &status.errors {
-            log::log_line("WARN", error);
+            log::log_line(Level::Warn, error);
         }
         if let Some(first_error) = status.errors.first() {
+            self.last_raw_hid_error = Some(first_error.clone());
             self.warning = Some(first_error.clone());
             let _ = self
                 .out
                 .send_blocking(RuntimeEvent::Warning(first_error.clone()));
+        } else if let Some(previous) = self.last_raw_hid_error.take()
+            && self.warning.as_deref() == Some(previous.as_str())
+        {
+            self.warning = None;
+            let _ = self.out.send_blocking(RuntimeEvent::ClearWarning);
         }
         let _ = self.out.send_blocking(RuntimeEvent::RawHidStatus(status));
         self.refresh_hid();
@@ -623,7 +653,7 @@ impl Worker {
     }
 
     fn record_warning(&mut self, message: String) {
-        log::log_line("WARN", &message);
+        log::log_line(Level::Warn, &message);
         self.warning = Some(message);
     }
 
@@ -688,7 +718,7 @@ impl Worker {
     }
 
     fn warn(&mut self, message: String) {
-        log::log_line("WARN", &message);
+        log::log_line(Level::Warn, &message);
         self.warning = Some(message.clone());
         let _ = self.out.send_blocking(RuntimeEvent::Warning(message));
     }

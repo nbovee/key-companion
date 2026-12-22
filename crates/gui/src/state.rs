@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use gpui_kit::{Context, WindowHandle};
 use key_companion_core::config::{
-    AppConfig, EncoderKeymap, FunctionKey, InputConfig, KnobConfig, KnobRole, MixCeiling,
+    AppConfig, DEFAULT_FIXED_CEILING_PERCENT, DEFAULT_MIX_STEP, DEFAULT_VOLUME_STEP, FunctionKey,
+    InputConfig, KnobConfig, KnobRole, MixCeiling,
 };
 use key_companion_core::engine::{EngineSnapshot, KnobState};
 use key_companion_core::model::{
@@ -12,6 +13,7 @@ use key_companion_core::model::{
 };
 use key_companion_win::RawHidStatus;
 
+use crate::log::{self, Level};
 use crate::runtime::{RuntimeEvent, RuntimeHandle};
 use crate::tray::{TrayManager, knob_direction};
 use crate::window::MainWindow;
@@ -188,6 +190,7 @@ impl AppState {
                 self.warning = warning;
             }
             RuntimeEvent::Warning(message) => self.warning = Some(message),
+            RuntimeEvent::ClearWarning => self.warning = None,
         }
 
         self.sync_trays();
@@ -379,8 +382,8 @@ impl AppState {
             Ok(()) => {
                 self.autostart = next;
                 self.warning = None;
-                crate::log::log_line(
-                    "INFO",
+                log::log_line(
+                    Level::Info,
                     &format!(
                         "launch at Windows login {}",
                         if next { "enabled" } else { "disabled" }
@@ -389,7 +392,7 @@ impl AppState {
             }
             Err(error) => {
                 let message = format!("Could not update Windows startup setting: {error}");
-                crate::log::log_line("WARN", &message);
+                log::log_line(Level::Warn, &message);
                 self.warning = Some(message);
             }
         }
@@ -421,16 +424,12 @@ impl AppState {
     }
 }
 
-/// Returns a knob's configuration entry.
-#[must_use]
-pub(crate) fn knob_config(config: &AppConfig, knob: KnobId) -> Option<&KnobConfig> {
-    config.knobs.iter().find(|entry| entry.id == knob)
-}
-
 /// Returns whether a knob is assigned to something.
 #[must_use]
 pub(crate) fn is_knob_active(config: &AppConfig, knob: KnobId) -> bool {
-    knob_config(config, knob).is_some_and(|entry| !matches!(&entry.role, KnobRole::Unassigned))
+    config
+        .knob(knob)
+        .is_some_and(|entry| !matches!(&entry.role, KnobRole::Unassigned))
 }
 
 /// Maps a role to its pill choice.
@@ -445,33 +444,25 @@ pub(crate) fn role_choice(role: &KnobRole) -> RoleChoice {
 
 /// Applies a role choice, preserving settings when the role is unchanged.
 pub(crate) fn set_role_in_config(config: &mut AppConfig, knob: KnobId, choice: RoleChoice) -> bool {
-    let current = knob_config(config, knob).map(|entry| entry.role.clone());
-    if current
-        .as_ref()
-        .is_some_and(|role| role_choice(role) == choice)
-    {
-        return false;
-    }
-    if current.is_none() && choice == RoleChoice::Unassigned {
+    let current = config.knob(knob).map(|entry| role_choice(&entry.role));
+    if current == Some(choice) || (current.is_none() && choice == RoleChoice::Unassigned) {
         return false;
     }
 
-    let role = match (choice, current) {
-        (RoleChoice::Volume, Some(KnobRole::Volume { .. }))
-        | (RoleChoice::DeviceMix, Some(KnobRole::DeviceMix { .. })) => return false,
-        (RoleChoice::Volume, _) => KnobRole::Volume {
+    let role = match choice {
+        RoleChoice::Volume => KnobRole::Volume {
             target: EndpointTarget::DefaultRender,
-            step: 0.02,
+            step: DEFAULT_VOLUME_STEP,
             press_mutes: true,
         },
-        (RoleChoice::DeviceMix, _) => KnobRole::DeviceMix {
+        RoleChoice::DeviceMix => KnobRole::DeviceMix {
             left: EndpointTarget::DefaultRender,
             right: EndpointTarget::DefaultCommunicationsRender,
-            step: 0.05,
+            step: DEFAULT_MIX_STEP,
             ceiling: default_mix_ceiling(config, knob),
             press_resets: true,
         },
-        (RoleChoice::Unassigned, _) => KnobRole::Unassigned,
+        RoleChoice::Unassigned => KnobRole::Unassigned,
     };
 
     upsert_knob(config, knob, role)
@@ -486,7 +477,7 @@ pub(crate) fn default_mix_ceiling(config: &AppConfig, knob: KnobId) -> MixCeilin
         .find(|entry| entry.id != knob && matches!(&entry.role, KnobRole::Volume { .. }))
         .map_or(
             MixCeiling::Fixed {
-                volume: Volume::clamped(0.8),
+                volume: Volume::from_percent(DEFAULT_FIXED_CEILING_PERCENT),
             },
             |entry| MixCeiling::Knob { knob: entry.id },
         )
@@ -494,7 +485,7 @@ pub(crate) fn default_mix_ceiling(config: &AppConfig, knob: KnobId) -> MixCeilin
 
 /// Inserts or replaces a knob entry.
 fn upsert_knob(config: &mut AppConfig, knob: KnobId, role: KnobRole) -> bool {
-    if let Some(entry) = config.knobs.iter_mut().find(|entry| entry.id == knob) {
+    if let Some(entry) = config.knob_mut(knob) {
         if entry.role == role {
             return false;
         }
@@ -511,7 +502,7 @@ pub(crate) fn set_volume_target_in_config(
     knob: KnobId,
     target: EndpointTarget,
 ) -> bool {
-    let Some(entry) = config.knobs.iter_mut().find(|entry| entry.id == knob) else {
+    let Some(entry) = config.knob_mut(knob) else {
         return false;
     };
     let KnobRole::Volume {
@@ -534,7 +525,7 @@ pub(crate) fn set_mix_target_in_config(
     side: MixSide,
     target: EndpointTarget,
 ) -> bool {
-    let Some(entry) = config.knobs.iter_mut().find(|entry| entry.id == knob) else {
+    let Some(entry) = config.knob_mut(knob) else {
         return false;
     };
     let KnobRole::DeviceMix { left, right, .. } = &mut entry.role else {
@@ -558,7 +549,8 @@ pub(crate) fn set_ceiling_linked_knob_in_config(
     master: KnobId,
 ) -> bool {
     if master == knob
-        || !knob_config(config, master)
+        || !config
+            .knob(master)
             .is_some_and(|entry| matches!(entry.role, KnobRole::Volume { .. }))
     {
         return false;
@@ -573,7 +565,8 @@ pub(crate) fn volume_knob_candidates(config: &AppConfig, exclude: KnobId) -> Vec
         .into_iter()
         .filter(|&id| {
             id != exclude
-                && knob_config(config, id)
+                && config
+                    .knob(id)
                     .is_some_and(|entry| matches!(entry.role, KnobRole::Volume { .. }))
         })
         .collect()
@@ -581,19 +574,19 @@ pub(crate) fn volume_knob_candidates(config: &AppConfig, exclude: KnobId) -> Vec
 
 /// Switches the mix ceiling to a fixed percentage.
 pub(crate) fn set_ceiling_fixed_in_config(config: &mut AppConfig, knob: KnobId) -> bool {
-    let volume = match knob_config(config, knob).map(|entry| &entry.role) {
+    let volume = match config.knob(knob).map(|entry| &entry.role) {
         Some(KnobRole::DeviceMix {
             ceiling: MixCeiling::Fixed { volume },
             ..
         }) => *volume,
-        _ => Volume::clamped(0.8),
+        _ => Volume::from_percent(DEFAULT_FIXED_CEILING_PERCENT),
     };
     set_ceiling_in_config(config, knob, MixCeiling::Fixed { volume })
 }
 
 /// Applies a [`MixCeiling`] to a device-mix knob.
 fn set_ceiling_in_config(config: &mut AppConfig, knob: KnobId, ceiling: MixCeiling) -> bool {
-    let Some(entry) = config.knobs.iter_mut().find(|entry| entry.id == knob) else {
+    let Some(entry) = config.knob_mut(knob) else {
         return false;
     };
     let KnobRole::DeviceMix {
@@ -615,7 +608,7 @@ pub(crate) fn adjust_fixed_ceiling_in_config(
     knob: KnobId,
     delta_percent: i8,
 ) -> bool {
-    let Some(entry) = config.knobs.iter_mut().find(|entry| entry.id == knob) else {
+    let Some(entry) = config.knob_mut(knob) else {
         return false;
     };
     let KnobRole::DeviceMix {
@@ -637,7 +630,7 @@ pub(crate) fn adjust_fixed_ceiling_in_config(
 #[cfg(test)]
 #[must_use]
 pub(crate) fn linked_master(config: &AppConfig, knob: KnobId) -> Option<KnobId> {
-    match knob_config(config, knob).map(|entry| &entry.role) {
+    match config.knob(knob).map(|entry| &entry.role) {
         Some(KnobRole::DeviceMix {
             ceiling: MixCeiling::Knob { knob: master },
             ..
@@ -648,7 +641,7 @@ pub(crate) fn linked_master(config: &AppConfig, knob: KnobId) -> Option<KnobId> 
 
 /// Sets the step size for a knob.
 pub(crate) fn set_step_in_config(config: &mut AppConfig, knob: KnobId, step: f32) -> bool {
-    let Some(entry) = config.knobs.iter_mut().find(|entry| entry.id == knob) else {
+    let Some(entry) = config.knob_mut(knob) else {
         return false;
     };
     let current = match &mut entry.role {
@@ -667,52 +660,16 @@ pub(crate) fn set_step_in_config(config: &mut AppConfig, knob: KnobId, step: f32
 /// Returns a knob's configured step, if it has one.
 #[must_use]
 pub(crate) fn knob_step_from_config(config: &AppConfig, knob: KnobId) -> Option<f32> {
-    match knob_config(config, knob).map(|entry| &entry.role) {
+    match config.knob(knob).map(|entry| &entry.role) {
         Some(KnobRole::Volume { step, .. } | KnobRole::DeviceMix { step, .. }) => Some(*step),
         Some(KnobRole::Unassigned) | None => None,
     }
 }
 
-/// Every selectable function key.
-#[must_use]
-pub(crate) fn all_function_keys() -> [FunctionKey; 12] {
-    [
-        FunctionKey::F13,
-        FunctionKey::F14,
-        FunctionKey::F15,
-        FunctionKey::F16,
-        FunctionKey::F17,
-        FunctionKey::F18,
-        FunctionKey::F19,
-        FunctionKey::F20,
-        FunctionKey::F21,
-        FunctionKey::F22,
-        FunctionKey::F23,
-        FunctionKey::F24,
-    ]
-}
-
-/// Returns the keymap for a knob, if the input backend has one.
-pub(crate) fn keymap_for(config: &AppConfig, knob: KnobId) -> Option<EncoderKeymap> {
-    let InputConfig::KeyboardHook {
-        q11_left,
-        q11_right,
-        q0,
-    } = &config.input
-    else {
-        return None;
-    };
-    Some(match knob {
-        KnobId::Q11Left => *q11_left,
-        KnobId::Q11Right => *q11_right,
-        KnobId::Q0 => *q0,
-    })
-}
-
 /// Returns one keybinding for a knob.
 #[must_use]
 pub(crate) fn key_for(config: &AppConfig, knob: KnobId, slot: KeySlot) -> Option<FunctionKey> {
-    let map = keymap_for(config, knob)?;
+    let map = config.input.keymap(knob)?;
     Some(match slot {
         KeySlot::Ccw => map.ccw,
         KeySlot::Cw => map.cw,
@@ -727,18 +684,8 @@ pub(crate) fn set_key_in_config(
     slot: KeySlot,
     key: FunctionKey,
 ) -> bool {
-    let InputConfig::KeyboardHook {
-        q11_left,
-        q11_right,
-        q0,
-    } = &mut config.input
-    else {
+    let Some(map) = config.input.keymap_mut(knob) else {
         return false;
-    };
-    let map = match knob {
-        KnobId::Q11Left => q11_left,
-        KnobId::Q11Right => q11_right,
-        KnobId::Q0 => q0,
     };
     let current = match slot {
         KeySlot::Ccw => &mut map.ccw,
