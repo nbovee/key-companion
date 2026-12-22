@@ -91,14 +91,6 @@ enum KnobEntry {
     },
 }
 
-/// The coarse category of a [`KnobEntry`], used to dispatch events.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KnobKind {
-    Volume,
-    DeviceMix,
-    Unassigned,
-}
-
 impl KnobEntry {
     fn from_config(config: KnobConfig) -> Self {
         let id = config.id;
@@ -215,14 +207,6 @@ impl KnobEntry {
             Self::Volume { id, .. } | Self::DeviceMix { id, .. } | Self::Unassigned { id } => *id,
         }
     }
-
-    const fn kind(&self) -> KnobKind {
-        match self {
-            Self::Volume { .. } => KnobKind::Volume,
-            Self::DeviceMix { .. } => KnobKind::DeviceMix,
-            Self::Unassigned { .. } => KnobKind::Unassigned,
-        }
-    }
 }
 
 /// Synchronous event-driven engine.
@@ -271,16 +255,16 @@ impl<A: AudioBackend> Engine<A> {
         let Some(index) = self.knobs.iter().position(|entry| entry.id() == event.knob) else {
             return Ok(KnobState::Unassigned);
         };
-        match self.knobs[index].kind() {
-            KnobKind::Volume => {
+        match self.knobs[index] {
+            KnobEntry::Volume { .. } => {
                 if self.is_mix_ceiling(event.knob) {
                     self.handle_linked_volume(index, event.action)
                 } else {
                     self.handle_plain_volume(index, event.action)
                 }
             }
-            KnobKind::DeviceMix => self.handle_device_mix(index, event.action),
-            KnobKind::Unassigned => Ok(KnobState::Unassigned),
+            KnobEntry::DeviceMix { .. } => self.handle_device_mix(index, event.action),
+            KnobEntry::Unassigned { .. } => Ok(KnobState::Unassigned),
         }
     }
 
@@ -291,6 +275,9 @@ impl<A: AudioBackend> Engine<A> {
     /// device-mix ceiling rescales every linked mix proportionally. All backend
     /// writes complete before any in-memory state changes, so a failed write
     /// leaves the engine untouched.
+    ///
+    /// Returns [`KnobState::Unassigned`] as a no-op if `knob` is unconfigured
+    /// or is not a volume knob.
     pub fn set_knob_volume(&mut self, knob: KnobId, volume: Volume) -> Result<KnobState> {
         let Some(index) = self.knobs.iter().position(|entry| entry.id() == knob) else {
             return Ok(KnobState::Unassigned);
@@ -386,6 +373,8 @@ impl<A: AudioBackend> Engine<A> {
     ///
     /// The new gains are written to both endpoints before the balance is
     /// committed in memory, so a failed write cannot desynchronize the engine.
+    /// Returns [`KnobState::Unassigned`] as a no-op if `knob` is unconfigured
+    /// or is not a device-mix knob.
     pub fn set_knob_balance(&mut self, knob: KnobId, balance: Balance) -> Result<KnobState> {
         let Some(index) = self.knobs.iter().position(|entry| entry.id() == knob) else {
             return Ok(KnobState::Unassigned);
@@ -883,94 +872,96 @@ impl<A: AudioBackend> Engine<A> {
     /// change without collapsing the ceiling when mix attenuation is active.
     pub fn invalidate_external_cache(&mut self) {
         for index in 0..self.knobs.len() {
-            let KnobEntry::Volume {
-                id: master_id,
-                target: master_target,
-                cached_volume: Some(cached),
+            self.reconcile_linked_master(index);
+        }
+    }
+
+    /// Checks one knob entry: if it is a cached linked master whose backend
+    /// endpoints drifted externally, either re-derives the ceiling/balance from
+    /// live gains or clears the cache so the next read re-syncs from WASAPI.
+    fn reconcile_linked_master(&mut self, index: usize) {
+        let KnobEntry::Volume {
+            id: master_id,
+            target: master_target,
+            cached_volume: Some(cached),
+            ..
+        } = &self.knobs[index]
+        else {
+            return;
+        };
+        let (master_id, master_target, cached) = (*master_id, master_target.clone(), *cached);
+        let mixes = self.linked_mixes(master_id);
+
+        let mut overlaps = false;
+        let mut unchanged = true;
+        let mut off_center_live: Option<(usize, Volume, Volume)> = None;
+
+        for (mix_index, left, right) in &mixes {
+            overlaps |= self.targets_same_endpoint(left, &master_target)
+                || self.targets_same_endpoint(right, &master_target);
+
+            let KnobEntry::DeviceMix {
+                balance,
+                left_gain,
+                right_gain,
                 ..
-            } = &self.knobs[index]
+            } = &self.knobs[*mix_index]
             else {
                 continue;
             };
-            let (master_id, master_target, cached) = (*master_id, master_target.clone(), *cached);
-            let mixes = self.linked_mixes(master_id);
+            let (balance, left_gain, right_gain) = (*balance, *left_gain, *right_gain);
 
-            let mut overlaps = false;
-            let mut unchanged = true;
-            let mut off_center_live: Option<(usize, Volume, Volume)> = None;
-
-            for (mix_index, left, right) in &mixes {
-                overlaps |= self.targets_same_endpoint(left, &master_target)
-                    || self.targets_same_endpoint(right, &master_target);
-
-                let KnobEntry::DeviceMix {
-                    balance,
-                    left_gain,
-                    right_gain,
-                    ..
-                } = &self.knobs[*mix_index]
-                else {
-                    continue;
-                };
-                let (balance, left_gain, right_gain) = (*balance, *left_gain, *right_gain);
-
-                if self.targets_same_endpoint(left, right) {
-                    unchanged &= self
-                        .backend
-                        .get_volume(left)
-                        .is_ok_and(|level| volumes_close(level, cached));
-                    continue;
-                }
-
-                let actual_left = self.backend.get_volume(left).ok();
-                let actual_right = self.backend.get_volume(right).ok();
-                unchanged &= actual_left.is_some_and(|level| volumes_close(level, left_gain))
-                    && actual_right.is_some_and(|level| volumes_close(level, right_gain));
-
-                if mixes.len() == 1
-                    && balance != Balance::CENTER
-                    && let (Some(al), Some(ar)) = (actual_left, actual_right)
-                {
-                    off_center_live = Some((*mix_index, al, ar));
-                }
-            }
-
-            if !overlaps {
+            if self.targets_same_endpoint(left, right) {
                 unchanged &= self
                     .backend
-                    .get_volume(&master_target)
+                    .get_volume(left)
                     .is_ok_and(|level| volumes_close(level, cached));
-            }
-            if unchanged {
                 continue;
             }
 
-            if let Some((mix_index, al, ar)) = off_center_live {
-                let ceiling = al.as_f32().max(ar.as_f32());
-                if let KnobEntry::Volume { cached_volume, .. } = &mut self.knobs[index] {
-                    *cached_volume = Some(Volume::clamped(ceiling));
-                }
-                if let KnobEntry::DeviceMix {
-                    balance,
-                    left_gain,
-                    right_gain,
-                    ..
-                } = &mut self.knobs[mix_index]
-                {
-                    if ceiling > 0.0 {
-                        let raw = if al.as_f32() >= ar.as_f32() {
-                            ar.as_f32() / al.as_f32() - 1.0
-                        } else {
-                            1.0 - al.as_f32() / ar.as_f32()
-                        };
-                        *balance = Balance::CENTER.adjust(raw);
-                    }
-                    *left_gain = al;
-                    *right_gain = ar;
-                }
-            } else if let KnobEntry::Volume { cached_volume, .. } = &mut self.knobs[index] {
-                *cached_volume = None;
+            let actual_left = self.backend.get_volume(left).ok();
+            let actual_right = self.backend.get_volume(right).ok();
+            unchanged &= actual_left.is_some_and(|level| volumes_close(level, left_gain))
+                && actual_right.is_some_and(|level| volumes_close(level, right_gain));
+
+            if mixes.len() == 1
+                && balance != Balance::CENTER
+                && let (Some(al), Some(ar)) = (actual_left, actual_right)
+            {
+                off_center_live = Some((*mix_index, al, ar));
             }
+        }
+
+        if !overlaps {
+            unchanged &= self
+                .backend
+                .get_volume(&master_target)
+                .is_ok_and(|level| volumes_close(level, cached));
+        }
+        if unchanged {
+            return;
+        }
+
+        if let Some((mix_index, actual_left, actual_right)) = off_center_live {
+            let ceiling = Volume::clamped(actual_left.as_f32().max(actual_right.as_f32()));
+            if let KnobEntry::Volume { cached_volume, .. } = &mut self.knobs[index] {
+                *cached_volume = Some(ceiling);
+            }
+            if let KnobEntry::DeviceMix {
+                balance,
+                left_gain,
+                right_gain,
+                ..
+            } = &mut self.knobs[mix_index]
+            {
+                if let Some(inferred) = infer_mix_balance(actual_left, actual_right) {
+                    *balance = inferred;
+                }
+                *left_gain = actual_left;
+                *right_gain = actual_right;
+            }
+        } else if let KnobEntry::Volume { cached_volume, .. } = &mut self.knobs[index] {
+            *cached_volume = None;
         }
     }
 
@@ -985,11 +976,26 @@ fn volumes_close(a: Volume, b: Volume) -> bool {
     (a.as_f32() - b.as_f32()).abs() <= VOLUME_SYNC_EPSILON
 }
 
+/// Infers a `ChatMix` balance from a pair of live endpoint volumes.
+///
+/// Returns `None` when both endpoints are silenced (`0.0`), because balance is
+/// indeterminate at zero ceiling and the prior balance should be preserved.
+fn infer_mix_balance(left: Volume, right: Volume) -> Option<Balance> {
+    let l = left.as_f32();
+    let r = right.as_f32();
+    if l.max(r) <= 0.0 {
+        return None;
+    }
+    let raw = if l >= r { r / l - 1.0 } else { 1.0 - l / r };
+    Some(Balance::CENTER.adjust(raw))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::{Engine, EngineSnapshot, KnobState};
+    use crate::assert_close;
     use crate::audio::{AudioBackend, MockAudioBackend};
     use crate::config::{AppConfig, InputConfig, KnobConfig, KnobRole, MixCeiling};
     use crate::error::{Error, Result};
@@ -997,13 +1003,6 @@ mod tests {
         AudioDeviceInfo, Balance, DeviceDirection, DeviceId, EndpointTarget, KnobAction, KnobEvent,
         KnobId, Volume,
     };
-
-    fn assert_close(actual: f32, expected: f32) {
-        assert!(
-            (actual - expected).abs() < 1e-6,
-            "expected {expected}, got {actual}"
-        );
-    }
 
     fn event(knob: KnobId, action: KnobAction) -> KnobEvent {
         KnobEvent { knob, action }

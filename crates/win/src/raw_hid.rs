@@ -189,20 +189,15 @@ pub fn matching_raw_hid_device_count(
 ) -> usize {
     devices
         .iter()
-        .filter(|device| {
-            device.has_raw_hid && device_matches_filter(selected_devices, &device.id())
-        })
+        .filter(|device| device.has_raw_hid && device_matches_filter(selected_devices, device.id()))
         .count()
 }
 
 /// Returns whether a VID:PID passes the selection filter (an empty selection
 /// matches every device).
 #[must_use]
-pub(crate) fn device_matches_filter(
-    selected_devices: &[HidDeviceId],
-    device: &HidDeviceId,
-) -> bool {
-    selected_devices.is_empty() || selected_devices.contains(device)
+pub(crate) fn device_matches_filter(selected_devices: &[HidDeviceId], device: HidDeviceId) -> bool {
+    selected_devices.is_empty() || selected_devices.contains(&device)
 }
 
 /// Returns whether a `hidapi` interface descriptor is a QMK Raw HID endpoint
@@ -215,7 +210,7 @@ fn is_matching_raw_hid_interface(selected_devices: &[HidDeviceId], info: &Device
         vendor_id: info.vendor_id(),
         product_id: info.product_id(),
     };
-    device_matches_filter(selected_devices, &id)
+    device_matches_filter(selected_devices, id)
 }
 
 /// Handle to a running [`RawHidSource`] or diagnostic monitor.
@@ -559,7 +554,7 @@ fn attach_matching_devices(
         };
 
         let open_info = RawHidOpenDevice {
-            id: device_id.clone(),
+            id: device_id,
             product: product.clone(),
         };
         let alive = Arc::new(AtomicBool::new(true));
@@ -570,7 +565,7 @@ fn attach_matching_devices(
         match thread::Builder::new()
             .name(format!("key-companion-hid-{device_id}"))
             .spawn(move || {
-                let exit = reader_loop(&device, &device_id, &product, &reader_sink, &reader_signal);
+                let exit = reader_loop(&device, device_id, &product, &reader_sink, &reader_signal);
                 reader_alive.store(false, Ordering::Release);
                 apply_reader_exit(exit, &reader_signal);
             }) {
@@ -647,7 +642,7 @@ fn apply_reader_exit(exit: ReaderExit, signal: &SupervisorSignal) {
 /// Blocking read loop for one open QMK Raw HID interface.
 fn reader_loop(
     device: &HidDevice,
-    device_id: &HidDeviceId,
+    device_id: HidDeviceId,
     product: &str,
     sink: &EventSink,
     signal: &SupervisorSignal,
@@ -669,7 +664,7 @@ fn reader_loop(
                     }
                     EventSink::Packets(sender) => {
                         let packet = RawHidPacket {
-                            device: device_id.clone(),
+                            device: device_id,
                             product: product.to_owned(),
                             bytes: report.to_vec(),
                             event: decoded,
@@ -742,7 +737,7 @@ mod tests {
             vendor_id: 0x3434,
             product_id: 0x01E0,
         };
-        assert!(device_matches_filter(&[], &q11));
+        assert!(device_matches_filter(&[], q11));
     }
 
     #[test]
@@ -760,10 +755,10 @@ mod tests {
             product_id: 0x5678,
         };
 
-        let selected = [q11.clone(), q0.clone()];
-        assert!(device_matches_filter(&selected, &q11));
-        assert!(device_matches_filter(&selected, &q0));
-        assert!(!device_matches_filter(&selected, &other));
+        let selected = [q11, q0];
+        assert!(device_matches_filter(&selected, q11));
+        assert!(device_matches_filter(&selected, q0));
+        assert!(!device_matches_filter(&selected, other));
     }
 
     #[test]

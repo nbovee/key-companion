@@ -2,8 +2,7 @@
 //!
 //! An [`InputSource`] turns hardware activity into [`KnobEvent`]s and pushes
 //! them through a channel. The engine only ever sees the channel, so the
-//! keyboard-hook backend (Milestone 2) and a future Raw HID backend are
-//! interchangeable.
+//! keyboard-hook backend and the QMK Raw HID backend are interchangeable.
 
 use std::sync::mpsc::Sender;
 

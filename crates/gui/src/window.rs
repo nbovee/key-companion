@@ -979,7 +979,7 @@ fn hid_card(state: &AppState, entity: &Entity<AppState>) -> impl IntoElement {
             devices = devices.child(
                 hid_row(state, device, format!("hid-raw-{index}-{id}"), true, open).on_click(
                     move |_, _, cx| {
-                        entity.update(cx, |state, cx| state.toggle_hid(id.clone(), cx));
+                        entity.update(cx, |state, cx| state.toggle_hid(id, cx));
                     },
                 ),
             );

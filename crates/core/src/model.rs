@@ -6,6 +6,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 
+/// Normalizes IEEE `-0.0` to `+0.0` so formatted values never display `-0.00`.
+#[inline]
+const fn normalize_zero(value: f32) -> f32 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
 /// A validated audio volume.
 ///
 /// The inner value is guaranteed to be finite and within `[0.0, 1.0]`. Values
@@ -27,7 +33,7 @@ impl Volume {
         if !value.is_finite() || !(Self::MIN.0..=Self::MAX.0).contains(&value) {
             return Err(Error::InvalidVolume(value));
         }
-        Ok(Self(value))
+        Ok(Self(normalize_zero(value)))
     }
 
     /// Creates a volume by clamping any `f32` into `[0.0, 1.0]`.
@@ -38,7 +44,13 @@ impl Volume {
         if value.is_nan() {
             return Self::MIN;
         }
-        Self(value.clamp(Self::MIN.0, Self::MAX.0))
+        Self(normalize_zero(value.clamp(Self::MIN.0, Self::MAX.0)))
+    }
+
+    /// Creates a volume from a percentage clamped into `0..=100`.
+    #[must_use]
+    pub fn from_percent(percent: u8) -> Self {
+        Self::clamped(f32::from(percent.min(100)) / 100.0)
     }
 
     /// Returns the underlying scalar.
@@ -56,8 +68,14 @@ impl Volume {
     }
 
     /// Returns the volume shifted by `delta`, clamped back into range.
+    ///
+    /// A `NaN` delta is treated as a no-op so invalid arithmetic cannot
+    /// unexpectedly silence or blast audio.
     #[must_use]
     pub fn adjust(self, delta: f32) -> Self {
+        if delta.is_nan() {
+            return self;
+        }
         Self::clamped(self.0 + delta)
     }
 }
@@ -74,6 +92,17 @@ impl From<Volume> for f32 {
     fn from(volume: Volume) -> Self {
         volume.0
     }
+}
+
+/// Which side of center a [`Balance`] favors for display and icon styling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BalanceSide {
+    /// Tilted toward the left endpoint.
+    Left,
+    /// Effectively centered (within display deadzone).
+    Center,
+    /// Tilted toward the right endpoint.
+    Right,
 }
 
 /// A validated stereo balance.
@@ -97,12 +126,15 @@ impl Balance {
     /// Distance from center below which a value is snapped back to [`Balance::CENTER`].
     const SNAP_THRESHOLD: f32 = 1e-4;
 
+    /// Display deadzone around center used by [`Balance::side`].
+    const DISPLAY_CENTER_THRESHOLD: f32 = 0.005;
+
     /// Creates a balance, rejecting non-finite values and values outside `[-1.0, 1.0]`.
     pub fn new(value: f32) -> Result<Self> {
         if !value.is_finite() || !(Self::LEFT.0..=Self::RIGHT.0).contains(&value) {
             return Err(Error::InvalidBalance(value));
         }
-        Ok(Self(value))
+        Ok(Self(normalize_zero(value)))
     }
 
     /// Creates a balance by clamping any `f32` into `[-1.0, 1.0]`.
@@ -113,7 +145,7 @@ impl Balance {
         if value.is_nan() {
             return Self::CENTER;
         }
-        Self(value.clamp(Self::LEFT.0, Self::RIGHT.0))
+        Self(normalize_zero(value.clamp(Self::LEFT.0, Self::RIGHT.0)))
     }
 
     /// Returns the underlying scalar.
@@ -122,13 +154,29 @@ impl Balance {
         self.0
     }
 
+    /// Classifies whether this balance favors the left, center, or right side.
+    #[must_use]
+    pub fn side(self) -> BalanceSide {
+        if self.0 < -Self::DISPLAY_CENTER_THRESHOLD {
+            BalanceSide::Left
+        } else if self.0 > Self::DISPLAY_CENTER_THRESHOLD {
+            BalanceSide::Right
+        } else {
+            BalanceSide::Center
+        }
+    }
+
     /// Returns the balance shifted by `delta`, clamped and snapped to center.
     ///
     /// Float drift from repeated increments/decrements can leave the balance at
     /// values such as `-2.98e-8`; such values are snapped to exact center so the
-    /// UI and audio path agree that the mix is centered.
+    /// UI and audio path agree that the mix is centered. A `NaN` delta is
+    /// treated as a no-op.
     #[must_use]
     pub fn adjust(self, delta: f32) -> Self {
+        if delta.is_nan() {
+            return self;
+        }
         let adjusted = Self::clamped(self.0 + delta);
         if adjusted.0.abs() < Self::SNAP_THRESHOLD {
             Self::CENTER
@@ -227,6 +275,18 @@ impl DeviceId {
     }
 }
 
+impl AsRef<str> for DeviceId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 impl TryFrom<String> for DeviceId {
     type Error = Error;
 
@@ -273,7 +333,7 @@ pub struct AudioDeviceInfo {
 /// A single keyboard commonly enumerates as several HID interfaces (boot
 /// keyboard, consumer control, `NKRO`, and QMK Raw HID); the vendor/product
 /// pair is what groups them back into one logical device.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HidDeviceId {
     /// USB vendor identifier.
     pub vendor_id: u16,
@@ -354,17 +414,11 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     use super::{
-        Balance, DeviceDirection, DeviceId, EndpointTarget, HidDeviceId, HidDeviceInfo, KnobAction,
-        KnobEvent, KnobId, Volume,
+        Balance, BalanceSide, DeviceDirection, DeviceId, EndpointTarget, HidDeviceId,
+        HidDeviceInfo, KnobAction, KnobEvent, KnobId, Volume,
     };
+    use crate::assert_close;
     use crate::error::Error;
-
-    fn assert_close(actual: f32, expected: f32) {
-        assert!(
-            (actual - expected).abs() < 1e-6,
-            "expected {expected}, got {actual}"
-        );
-    }
 
     #[derive(Debug, Serialize, Deserialize)]
     struct VolumeHolder {
@@ -422,7 +476,15 @@ mod tests {
         assert_close(base.adjust(-0.2).as_f32(), 0.3);
         assert_eq!(base.adjust(5.0), Volume::MAX);
         assert_eq!(base.adjust(-5.0), Volume::MIN);
-        assert_eq!(base.adjust(f32::NAN), Volume::MIN);
+        assert_eq!(base.adjust(f32::NAN), base);
+    }
+
+    #[test]
+    fn volume_normalizes_negative_zero_and_supports_from_percent() {
+        assert!(Volume::new(-0.0).unwrap().as_f32().is_sign_positive());
+        assert!(Volume::clamped(-0.0).as_f32().is_sign_positive());
+        assert_eq!(Volume::from_percent(80).percent(), 80);
+        assert_eq!(Volume::from_percent(150), Volume::MAX);
     }
 
     #[test]
@@ -474,6 +536,19 @@ mod tests {
         assert_eq!(Balance::CENTER.adjust(-10.0), Balance::LEFT);
         assert_eq!(Balance::CENTER.adjust(10.0), Balance::RIGHT);
         assert_close(Balance::CENTER.adjust(0.5).as_f32(), 0.5);
+        let tilted = Balance::clamped(-0.4);
+        assert_eq!(tilted.adjust(f32::NAN), tilted);
+    }
+
+    #[test]
+    fn balance_normalizes_negative_zero_and_classifies_sides() {
+        assert!(Balance::new(-0.0).unwrap().as_f32().is_sign_positive());
+        assert!(Balance::clamped(-0.0).as_f32().is_sign_positive());
+        assert_eq!(Balance::clamped(-0.01).side(), BalanceSide::Left);
+        assert_eq!(Balance::clamped(-0.004).side(), BalanceSide::Center);
+        assert_eq!(Balance::CENTER.side(), BalanceSide::Center);
+        assert_eq!(Balance::clamped(0.004).side(), BalanceSide::Center);
+        assert_eq!(Balance::clamped(0.01).side(), BalanceSide::Right);
     }
 
     #[test]
@@ -534,6 +609,8 @@ mod tests {
     fn device_id_trims_and_rejects_empty_values() {
         let id = DeviceId::new("  speakers  ").unwrap();
         assert_eq!(id.as_str(), "speakers");
+        assert_eq!(id.as_ref(), "speakers");
+        assert_eq!(id.to_string(), "speakers");
 
         assert!(matches!(DeviceId::new(""), Err(Error::EmptyDeviceId)));
         assert!(matches!(DeviceId::new("   "), Err(Error::EmptyDeviceId)));

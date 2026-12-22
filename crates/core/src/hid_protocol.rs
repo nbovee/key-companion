@@ -87,7 +87,8 @@ pub const fn knob_id_from_byte(byte: u8) -> Option<KnobId> {
 /// Encodes a [`KnobEvent`] into a 32-byte protocol v1 Raw HID report.
 ///
 /// Returns `None` for a zero-step turn (`KnobAction::Turn(0)`), which has no
-/// direction and is not transmitted on the wire.
+/// direction and is not transmitted on the wire. Non-zero turn magnitudes are
+/// clamped to `1..=MAX_TURN_DELTA`.
 #[must_use]
 pub fn encode_knob_event(event: KnobEvent) -> Option<[u8; REPORT_SIZE]> {
     let (action_byte, delta_byte) = match event.action {

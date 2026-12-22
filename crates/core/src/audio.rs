@@ -1,8 +1,8 @@
 //! Safe audio backend boundary.
 //!
-//! The core never talks to the Windows Core Audio APIs directly. Milestone 1B
-//! supplies an implementation of [`AudioBackend`]; the engine and its tests use
-//! the same trait.
+//! The core never talks to OS audio APIs directly. `key-companion-win` supplies
+//! the Windows Core Audio (`WASAPI`) implementation of [`AudioBackend`], while
+//! the engine and its tests drive the exact same trait.
 
 #[cfg(any(test, feature = "test-support"))]
 use std::cell::RefCell;
@@ -14,10 +14,8 @@ use crate::model::{AudioDeviceInfo, DeviceId, EndpointTarget, Volume};
 
 /// Control surface for audio endpoints.
 ///
-/// Implementations must be safe Rust: no `unsafe` code is allowed anywhere in
-/// Milestone 1A, and the eventual Windows backend is expected to wrap the
-/// `windows` crate's safe helpers or isolate any unavoidable calls in a
-/// dedicated, documented module.
+/// The trait boundary itself is 100% safe Rust; OS backends isolate any
+/// unavoidable FFI/COM calls behind private, documented `ffi` modules.
 pub trait AudioBackend {
     /// Lists every endpoint the backend can address.
     fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>>;

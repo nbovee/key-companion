@@ -20,24 +20,24 @@ pub struct ChatMixGains {
 #[must_use]
 pub fn chat_mix_gains(balance: Balance, ceiling: Volume) -> ChatMixGains {
     let offset = balance.as_f32();
-    let ceiling = ceiling.as_f32();
+    let max_gain = ceiling.as_f32();
 
     if offset < 0.0 {
         // Fully left: right device fades out as `offset` approaches -1.
         ChatMixGains {
-            left: Volume::clamped(ceiling),
-            right: Volume::clamped(ceiling * (1.0 + offset)),
+            left: ceiling,
+            right: Volume::clamped(max_gain * (1.0 + offset)),
         }
     } else if offset > 0.0 {
         // Fully right: left device fades out as `offset` approaches 1.
         ChatMixGains {
-            left: Volume::clamped(ceiling * (1.0 - offset)),
-            right: Volume::clamped(ceiling),
+            left: Volume::clamped(max_gain * (1.0 - offset)),
+            right: ceiling,
         }
     } else {
         ChatMixGains {
-            left: Volume::clamped(ceiling),
-            right: Volume::clamped(ceiling),
+            left: ceiling,
+            right: ceiling,
         }
     }
 }
@@ -47,14 +47,8 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::chat_mix_gains;
+    use crate::assert_close;
     use crate::model::{Balance, Volume};
-
-    fn assert_close(actual: f32, expected: f32) {
-        assert!(
-            (actual - expected).abs() < 1e-6,
-            "expected {expected}, got {actual}"
-        );
-    }
 
     fn ceiling(value: f32) -> Volume {
         Volume::new(value).unwrap()

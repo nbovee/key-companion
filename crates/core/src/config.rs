@@ -1,6 +1,7 @@
 //! Validated, human-editable TOML configuration.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::model::{EndpointTarget, HidDeviceId, KnobId, Volume};
+
+/// Default per-detent volume step (`2%`).
+pub const DEFAULT_VOLUME_STEP: f32 = 0.02;
+
+/// Default per-detent device-mix balance step (`5%`).
+pub const DEFAULT_MIX_STEP: f32 = 0.05;
+
+/// Default fixed device-mix ceiling percentage (`80%`).
+pub const DEFAULT_FIXED_CEILING_PERCENT: u8 = 80;
 
 /// A function key that can be bound to an encoder direction or press.
 ///
@@ -44,6 +54,22 @@ pub enum FunctionKey {
 }
 
 impl FunctionKey {
+    /// Every supported function key, in ascending `F13`..=`F24` order.
+    pub const ALL: [Self; 12] = [
+        Self::F13,
+        Self::F14,
+        Self::F15,
+        Self::F16,
+        Self::F17,
+        Self::F18,
+        Self::F19,
+        Self::F20,
+        Self::F21,
+        Self::F22,
+        Self::F23,
+        Self::F24,
+    ];
+
     /// Returns the Windows virtual-key code (`VK_F13`..=`VK_F24`, `0x7C`..=`0x87`).
     #[must_use]
     pub const fn vk_code(self) -> u16 {
@@ -61,6 +87,12 @@ impl FunctionKey {
             Self::F23 => 0x86,
             Self::F24 => 0x87,
         }
+    }
+}
+
+impl fmt::Display for FunctionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
     }
 }
 
@@ -121,6 +153,42 @@ impl InputConfig {
     #[must_use]
     pub const fn is_raw_hid(&self) -> bool {
         matches!(self, Self::RawHid)
+    }
+
+    /// Returns the [`EncoderKeymap`] for `knob` when using `KeyboardHook`.
+    #[must_use]
+    pub const fn keymap(&self, knob: KnobId) -> Option<EncoderKeymap> {
+        let Self::KeyboardHook {
+            q11_left,
+            q11_right,
+            q0,
+        } = self
+        else {
+            return None;
+        };
+        Some(match knob {
+            KnobId::Q11Left => *q11_left,
+            KnobId::Q11Right => *q11_right,
+            KnobId::Q0 => *q0,
+        })
+    }
+
+    /// Returns a mutable reference to `knob`'s [`EncoderKeymap`] when using `KeyboardHook`.
+    #[must_use]
+    pub const fn keymap_mut(&mut self, knob: KnobId) -> Option<&mut EncoderKeymap> {
+        let Self::KeyboardHook {
+            q11_left,
+            q11_right,
+            q0,
+        } = self
+        else {
+            return None;
+        };
+        Some(match knob {
+            KnobId::Q11Left => q11_left,
+            KnobId::Q11Right => q11_right,
+            KnobId::Q0 => q0,
+        })
     }
 }
 
@@ -231,7 +299,7 @@ impl Default for AppConfig {
                     id: KnobId::Q11Left,
                     role: KnobRole::Volume {
                         target: EndpointTarget::DefaultRender,
-                        step: 0.02,
+                        step: DEFAULT_VOLUME_STEP,
                         press_mutes: true,
                     },
                 },
@@ -239,7 +307,7 @@ impl Default for AppConfig {
                     id: KnobId::Q0,
                     role: KnobRole::Volume {
                         target: EndpointTarget::DefaultCapture,
-                        step: 0.02,
+                        step: DEFAULT_VOLUME_STEP,
                         press_mutes: true,
                     },
                 },
@@ -248,7 +316,7 @@ impl Default for AppConfig {
                     role: KnobRole::DeviceMix {
                         left: EndpointTarget::DefaultRender,
                         right: EndpointTarget::DefaultCommunicationsRender,
-                        step: 0.05,
+                        step: DEFAULT_MIX_STEP,
                         ceiling: MixCeiling::Knob {
                             knob: KnobId::Q11Left,
                         },
@@ -262,10 +330,23 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Returns the configuration entry for `id`, if present.
+    #[must_use]
+    pub fn knob(&self, id: KnobId) -> Option<&KnobConfig> {
+        self.knobs.iter().find(|entry| entry.id == id)
+    }
+
+    /// Returns a mutable reference to the configuration entry for `id`, if present.
+    #[must_use]
+    pub fn knob_mut(&mut self, id: KnobId) -> Option<&mut KnobConfig> {
+        self.knobs.iter_mut().find(|entry| entry.id == id)
+    }
+
     /// Checks the configuration for semantic errors that TOML alone cannot catch.
     ///
     /// Rejects duplicate knob entries, invalid step sizes, empty endpoint names,
-    /// a mix with identical endpoints, and duplicate function keys.
+    /// a mix with identical endpoints, duplicate function keys, and duplicate
+    /// HID device selections.
     pub fn validate(&self) -> Result<()> {
         let mut seen_knobs = HashSet::with_capacity(self.knobs.len());
         for knob in &self.knobs {
@@ -288,11 +369,7 @@ impl AppConfig {
                         knob.id
                     )));
                 }
-                let Some(master) = self
-                    .knobs
-                    .iter()
-                    .find(|candidate| candidate.id == *master_id)
-                else {
+                let Some(master) = self.knob(*master_id) else {
                     return Err(Error::InvalidConfig(format!(
                         "knob `{}` links its mix ceiling to unconfigured knob `{master_id}`",
                         knob.id
@@ -328,9 +405,18 @@ impl AppConfig {
             for key in bindings {
                 if !seen_keys.insert(key) {
                     return Err(Error::InvalidConfig(format!(
-                        "function key `{key:?}` is bound more than once"
+                        "function key `{key}` is bound more than once"
                     )));
                 }
+            }
+        }
+
+        let mut seen_hid = HashSet::with_capacity(self.selected_hid_devices.len());
+        for device in &self.selected_hid_devices {
+            if !seen_hid.insert(*device) {
+                return Err(Error::InvalidConfig(format!(
+                    "HID device `{device}` is listed more than once in `selected_hid_devices`"
+                )));
             }
         }
 
@@ -1200,23 +1286,55 @@ role = { mode = "unassigned" }
         assert_eq!(FunctionKey::F13.vk_code(), 0x7C);
         assert_eq!(FunctionKey::F15.vk_code(), 0x7E);
         assert_eq!(FunctionKey::F24.vk_code(), 0x87);
+        assert_eq!(FunctionKey::F13.to_string(), "F13");
+        assert_eq!(FunctionKey::F24.to_string(), "F24");
 
-        let keys = [
-            FunctionKey::F13,
-            FunctionKey::F14,
-            FunctionKey::F15,
-            FunctionKey::F16,
-            FunctionKey::F17,
-            FunctionKey::F18,
-            FunctionKey::F19,
-            FunctionKey::F20,
-            FunctionKey::F21,
-            FunctionKey::F22,
-            FunctionKey::F23,
-            FunctionKey::F24,
-        ];
-        let codes: Vec<u16> = keys.iter().map(|key| key.vk_code()).collect();
+        let codes: Vec<u16> = FunctionKey::ALL.iter().map(|key| key.vk_code()).collect();
+        assert_eq!(codes.len(), 12);
         assert!(codes.windows(2).all(|pair| pair[1] == pair[0] + 1));
+    }
+
+    #[test]
+    fn rejects_duplicate_selected_hid_devices() {
+        let device = HidDeviceId {
+            vendor_id: 0x3434,
+            product_id: 0x0A11,
+        };
+        let config = AppConfig {
+            selected_hid_devices: vec![device, device],
+            ..AppConfig::default()
+        };
+        assert!(matches!(
+            config.validate(),
+            Err(Error::InvalidConfig(message)) if message.contains("selected_hid_devices")
+        ));
+    }
+
+    #[test]
+    fn input_config_keymap_and_app_config_knob_accessors_work() {
+        let mut config = AppConfig::default();
+        assert_eq!(config.knob(KnobId::Q0).map(|k| k.id), Some(KnobId::Q0));
+        if let Some(knob) = config.knob_mut(KnobId::Q0) {
+            knob.role = KnobRole::Unassigned;
+        }
+        assert!(matches!(
+            config.knob(KnobId::Q0).map(|k| &k.role),
+            Some(KnobRole::Unassigned)
+        ));
+
+        let q11_left = config.input.keymap(KnobId::Q11Left).unwrap();
+        assert_eq!(q11_left.ccw, FunctionKey::F13);
+        if let Some(map) = config.input.keymap_mut(KnobId::Q11Left) {
+            map.ccw = FunctionKey::F22;
+        }
+        assert_eq!(
+            config.input.keymap(KnobId::Q11Left).unwrap().ccw,
+            FunctionKey::F22
+        );
+
+        config.input = InputConfig::RawHid;
+        assert_eq!(config.input.keymap(KnobId::Q11Left), None);
+        assert!(config.input.keymap_mut(KnobId::Q11Left).is_none());
     }
 
     #[test]

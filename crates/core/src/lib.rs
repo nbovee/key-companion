@@ -30,3 +30,13 @@ pub mod tray_render;
 
 pub use config::AppConfig;
 pub use error::{Error, Result};
+
+/// Shared floating-point tolerance assertion for unit tests across `core`.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_close(actual: f32, expected: f32) {
+    assert!(
+        (actual - expected).abs() < 1e-6,
+        "expected {expected}, got {actual}"
+    );
+}
