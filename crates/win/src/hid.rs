@@ -123,14 +123,15 @@ pub(crate) fn aggregate_hid_interfaces(interfaces: Vec<HidInterface>) -> Vec<Hid
             || !(device.manufacturer.is_empty() && device.product.is_empty())
     });
 
-    devices.sort_by(|a, b| {
-        b.has_raw_hid
-            .cmp(&a.has_raw_hid)
-            .then_with(|| is_keychron(b).cmp(&is_keychron(a)))
-            .then_with(|| a.product.to_lowercase().cmp(&b.product.to_lowercase()))
-            .then_with(|| a.product.cmp(&b.product))
-            .then_with(|| a.vendor_id.cmp(&b.vendor_id))
-            .then_with(|| a.product_id.cmp(&b.product_id))
+    devices.sort_by_cached_key(|device| {
+        (
+            !device.has_raw_hid,
+            !is_keychron(device),
+            device.product.to_lowercase(),
+            device.product.clone(),
+            device.vendor_id,
+            device.product_id,
+        )
     });
 
     devices

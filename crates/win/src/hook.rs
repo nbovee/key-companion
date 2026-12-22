@@ -66,10 +66,19 @@ impl KeymapTable {
                 (keymap.cw, KnobAction::Turn(1)),
                 (keymap.press, KnobAction::Press),
             ] {
-                let index = usize::from(key.vk_code() - VK_F13);
+                let Some(index) = key
+                    .vk_code()
+                    .checked_sub(VK_F13)
+                    .map(usize::from)
+                    .filter(|&index| index < KEY_COUNT)
+                else {
+                    return Err(Error::InvalidConfig(format!(
+                        "function key `{key}` is outside the supported F13..=F24 range"
+                    )));
+                };
                 if entries[index].is_some() {
                     return Err(Error::InvalidConfig(format!(
-                        "function key `{key:?}` is bound to more than one knob action"
+                        "function key `{key}` is bound to more than one knob action"
                     )));
                 }
                 entries[index] = Some(KnobEvent { knob, action });
@@ -157,9 +166,9 @@ impl KeyboardHookSource {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InputBackend`] when `input` selects the not-yet-supported
-    /// `raw_hid` backend, and [`Error::InvalidConfig`] when two actions share a
-    /// function key.
+    /// Returns [`Error::InputBackend`] when `input` selects the `raw_hid`
+    /// backend, and [`Error::InvalidConfig`] when two actions share a function
+    /// key.
     pub fn from_input_config(input: &InputConfig) -> Result<Self> {
         match input {
             InputConfig::KeyboardHook {
@@ -289,11 +298,14 @@ mod ffi {
                     (u32::try_from(wparam.0), u16::try_from(keyboard.vkCode))
                 {
                     let decision = HOOK_STATE.with(|cell| {
-                        cell.borrow_mut()
-                            .as_mut()
-                            .map_or(HookDecision::PassThrough, |state| {
-                                state.handle_key_message(message, vk_code)
+                        cell.try_borrow_mut()
+                            .ok()
+                            .and_then(|mut guard| {
+                                guard
+                                    .as_mut()
+                                    .map(|state| state.handle_key_message(message, vk_code))
                             })
+                            .unwrap_or(HookDecision::PassThrough)
                     });
                     if decision == HookDecision::Swallow {
                         return LRESULT(1);

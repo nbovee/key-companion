@@ -260,6 +260,10 @@ impl Drop for RawHidHandle {
 
 /// Shared wakeup + shutdown primitive between the hotplug watcher, per-device
 /// reader threads, handle, and supervisor thread.
+///
+/// Mirrors the shutdown flag into an [`AtomicBool`] so reader threads can check
+/// [`Self::is_stopped`] lock-free on every read timeout while the supervisor
+/// coordinates wakeups through the [`Mutex`] and [`Condvar`].
 #[derive(Debug)]
 struct SupervisorSignal {
     stopped: AtomicBool,
@@ -314,9 +318,9 @@ impl SupervisorSignal {
     /// Parks the supervisor until a rescan is requested, shutdown is triggered,
     /// or `fallback_timeout` expires (when `Some`).
     ///
-    /// When `fallback_timeout` is `None` (normal operation with the Win32
-    /// `WM_DEVICECHANGE` watcher active), the thread sleeps indefinitely with
-    /// zero periodic wakeups.
+    /// When `fallback_timeout` is `None` (normal operation with the `cfgmgr32`
+    /// `CM_Register_Notification` hotplug watcher active), the thread sleeps
+    /// indefinitely with zero periodic wakeups.
     fn wait_for_rescan(&self, fallback_timeout: Option<Duration>) -> WaitOutcome {
         let Ok(mut guard) = self.state.lock() else {
             return WaitOutcome::Shutdown;
@@ -598,12 +602,12 @@ fn snapshot_status(readers: &HashMap<CString, ReaderEntry>, errors: Vec<String>)
         .filter(|entry| entry.alive.load(Ordering::Acquire))
         .map(|entry| entry.device.clone())
         .collect();
-    open_devices.sort_by(|a, b| {
-        a.product
-            .to_lowercase()
-            .cmp(&b.product.to_lowercase())
-            .then_with(|| a.id.vendor_id.cmp(&b.id.vendor_id))
-            .then_with(|| a.id.product_id.cmp(&b.id.product_id))
+    open_devices.sort_by_cached_key(|device| {
+        (
+            device.product.to_lowercase(),
+            device.id.vendor_id,
+            device.id.product_id,
+        )
     });
     RawHidStatus {
         open_devices,

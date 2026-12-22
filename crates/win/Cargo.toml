@@ -1,6 +1,6 @@
 [package]
 name = "key-companion-win"
-description = "Windows Core Audio (WASAPI) backend for key-companion"
+description = "Windows audio (WASAPI), keyboard hook, Raw HID, hotplug, and desktop integration backends for key-companion"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

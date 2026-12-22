@@ -3,6 +3,7 @@
 //! Reads and writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` under
 //! the value name `KeyCompanion`. No administrator privileges are required.
 
+use std::os::windows::ffi::OsStrExt as _;
 use std::path::Path;
 
 use key_companion_core::error::{Error, Result};
@@ -23,21 +24,26 @@ pub fn is_autostart_enabled() -> Result<bool> {
 pub fn set_autostart_enabled(enabled: bool) -> Result<()> {
     if enabled {
         let exe = std::env::current_exe().map_err(|error| {
-            Error::InputBackend(format!(
+            Error::Platform(format!(
                 "could not resolve current executable path for autostart: {error}"
             ))
         })?;
-        let command = format_run_command(&exe);
-        ffi::write_run_value(RUN_SUBKEY, VALUE_NAME, &command)
+        let command_wide = format_run_command_wide(&exe);
+        ffi::write_run_value(RUN_SUBKEY, VALUE_NAME, &command_wide)
     } else {
         ffi::delete_run_value(RUN_SUBKEY, VALUE_NAME)
     }
 }
 
-/// Formats an executable path as a quoted Windows `Run` registry command.
+/// Formats an executable path as a NUL-terminated, quoted UTF-16 Windows `Run`
+/// registry command without lossy UTF-8 round-tripping.
 #[must_use]
-pub(crate) fn format_run_command(exe_path: &Path) -> String {
-    format!("\"{}\"", exe_path.display())
+pub(crate) fn format_run_command_wide(exe_path: &Path) -> Vec<u16> {
+    let quote = u16::from(b'"');
+    std::iter::once(quote)
+        .chain(exe_path.as_os_str().encode_wide())
+        .chain([quote, 0])
+        .collect()
 }
 
 /// Extracts the executable path from a Windows `Run` registry value, returning
@@ -63,11 +69,13 @@ mod ffi {
     use key_companion_core::error::{Error, Result};
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE,
-        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-        RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ,
+        REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
+        RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows::core::PCWSTR;
+
+    use crate::to_wide_nul;
 
     /// Owned registry key handle closed on drop.
     struct OwnedHkey(HKEY);
@@ -82,8 +90,8 @@ mod ffi {
         }
     }
 
-    fn to_wide_nul(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(std::iter::once(0)).collect()
+    fn is_string_reg_type(kind: REG_VALUE_TYPE) -> bool {
+        kind == REG_SZ || kind == REG_EXPAND_SZ
     }
 
     pub(super) fn read_run_value(subkey: &str, name: &str) -> Result<Option<String>> {
@@ -104,7 +112,7 @@ mod ffi {
             return Ok(None);
         }
         if status != ERROR_SUCCESS {
-            return Err(Error::InputBackend(format!(
+            return Err(Error::Platform(format!(
                 "failed to open Windows startup registry key: {status:?}"
             )));
         }
@@ -128,11 +136,11 @@ mod ffi {
             return Ok(None);
         }
         if status != ERROR_SUCCESS {
-            return Err(Error::InputBackend(format!(
+            return Err(Error::Platform(format!(
                 "failed to query Windows startup registry value: {status:?}"
             )));
         }
-        if byte_len == 0 {
+        if byte_len == 0 || !is_string_reg_type(kind) {
             return Ok(None);
         }
 
@@ -150,9 +158,12 @@ mod ffi {
             )
         };
         if status != ERROR_SUCCESS {
-            return Err(Error::InputBackend(format!(
+            return Err(Error::Platform(format!(
                 "failed to read Windows startup registry value: {status:?}"
             )));
+        }
+        if !is_string_reg_type(kind) {
+            return Ok(None);
         }
 
         let valid_bytes = &buffer[..(byte_len as usize).min(buffer.len())];
@@ -166,7 +177,7 @@ mod ffi {
         Ok(Some(String::from_utf16_lossy(&wide)))
     }
 
-    pub(super) fn write_run_value(subkey: &str, name: &str, command: &str) -> Result<()> {
+    pub(super) fn write_run_value(subkey: &str, name: &str, command_wide: &[u16]) -> Result<()> {
         let subkey_wide = to_wide_nul(subkey);
         let mut raw_key = HKEY::default();
         // SAFETY: `subkey_wide` is NUL-terminated; creates or opens the per-user
@@ -177,7 +188,7 @@ mod ffi {
                 PCWSTR(subkey_wide.as_ptr()),
                 Some(0),
                 PCWSTR::null(),
-                windows::Win32::System::Registry::REG_OPTION_NON_VOLATILE,
+                REG_OPTION_NON_VOLATILE,
                 KEY_SET_VALUE,
                 None,
                 &raw mut raw_key,
@@ -185,15 +196,14 @@ mod ffi {
             )
         };
         if status != ERROR_SUCCESS {
-            return Err(Error::InputBackend(format!(
+            return Err(Error::Platform(format!(
                 "failed to open Windows startup registry key for writing: {status:?}"
             )));
         }
         let key = OwnedHkey(raw_key);
 
         let name_wide = to_wide_nul(name);
-        let value_wide = to_wide_nul(command);
-        let value_bytes: Vec<u8> = value_wide
+        let value_bytes: Vec<u8> = command_wide
             .iter()
             .flat_map(|unit| unit.to_le_bytes())
             .collect();
@@ -210,7 +220,7 @@ mod ffi {
             )
         };
         if status != ERROR_SUCCESS {
-            return Err(Error::InputBackend(format!(
+            return Err(Error::Platform(format!(
                 "failed to write Windows startup registry value: {status:?}"
             )));
         }
@@ -235,7 +245,7 @@ mod ffi {
             return Ok(());
         }
         if status != ERROR_SUCCESS {
-            return Err(Error::InputBackend(format!(
+            return Err(Error::Platform(format!(
                 "failed to open Windows startup registry key: {status:?}"
             )));
         }
@@ -247,7 +257,7 @@ mod ffi {
         if status == ERROR_FILE_NOT_FOUND || status == ERROR_SUCCESS {
             return Ok(());
         }
-        Err(Error::InputBackend(format!(
+        Err(Error::Platform(format!(
             "failed to remove Windows startup registry value: {status:?}"
         )))
     }
@@ -259,13 +269,15 @@ mod tests {
 
     use std::path::Path;
 
-    use super::{format_run_command, parse_run_command};
+    use super::{format_run_command_wide, parse_run_command};
 
     #[test]
     fn formats_and_parses_quoted_run_commands() {
         let path =
             Path::new(r"C:\Users\nick\AppData\Local\Programs\Key Companion\key-companion-gui.exe");
-        let formatted = format_run_command(path);
+        let wide = format_run_command_wide(path);
+        assert_eq!(wide.last(), Some(&0));
+        let formatted = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
         assert_eq!(
             formatted,
             r#""C:\Users\nick\AppData\Local\Programs\Key Companion\key-companion-gui.exe""#

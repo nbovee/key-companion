@@ -150,23 +150,22 @@ fn resolve_device_by_name<'a>(
     }
 
     let needle = trimmed.to_lowercase();
-    let exact: Vec<&AudioDeviceInfo> = devices
-        .iter()
-        .filter(|device| device.name.trim().to_lowercase() == needle)
-        .collect();
+    let mut exact = Vec::new();
+    let mut partial = Vec::new();
+    for device in devices {
+        let lower = device.name.trim().to_lowercase();
+        if lower == needle {
+            exact.push(device);
+        } else if lower.contains(&needle) {
+            partial.push(device);
+        }
+    }
 
     match exact.as_slice() {
         [device] => return Ok(device),
         [] => {}
-        many => {
-            return Err(ambiguous_name_error(trimmed, many));
-        }
+        many => return Err(ambiguous_name_error(trimmed, many)),
     }
-
-    let partial: Vec<&AudioDeviceInfo> = devices
-        .iter()
-        .filter(|device| device.name.to_lowercase().contains(&needle))
-        .collect();
 
     match partial.as_slice() {
         [device] => Ok(device),
@@ -519,7 +518,7 @@ mod ffi {
 
     /// Opens a specific endpoint by its stable id.
     fn device_by_id(enumerator: &IMMDeviceEnumerator, id: &str) -> Result<IMMDevice> {
-        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide = crate::to_wide_nul(id);
 
         // SAFETY: `wide` is a NUL-terminated UTF-16 buffer that outlives this call, and
         // `enumerator` is live. `GetDevice` returns an owned `IMMDevice` or a failure

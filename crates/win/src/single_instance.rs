@@ -77,6 +77,7 @@ mod ffi {
     use windows::core::PCWSTR;
 
     use super::{SingleInstanceGuard, SingleInstanceOutcome};
+    use crate::to_wide_nul;
 
     /// Owned Win32 `HANDLE` that closes unconditionally on drop.
     #[derive(Debug)]
@@ -97,13 +98,21 @@ mod ffi {
         }
     }
 
-    /// Raw handle pointer copy passed to the listener thread while `GuardInner`
-    /// guarantees the owning handles outlive the joined thread.
+    /// Borrowed Win32 `HANDLE` sent to the listener thread while `GuardInner`
+    /// guarantees the owning [`OwnedHandle`]s outlive the joined thread.
     #[derive(Clone, Copy)]
-    struct WaitHandles {
-        shutdown: usize,
-        activate: usize,
+    struct SendHandle(HANDLE);
+
+    impl SendHandle {
+        const fn raw(self) -> HANDLE {
+            self.0
+        }
     }
+
+    // SAFETY: Win32 event handles are process-wide kernel objects that may be
+    // waited on from any thread; `GuardInner::drop` signals and joins the
+    // listener thread before closing either handle.
+    unsafe impl Send for SendHandle {}
 
     #[derive(Debug)]
     pub(super) struct GuardInner {
@@ -126,10 +135,6 @@ mod ffi {
         }
     }
 
-    fn to_wide_nul(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
     pub(super) fn acquire(
         mutex_name: &str,
         event_name: &str,
@@ -140,7 +145,7 @@ mod ffi {
         // uses default security attributes.
         let mutex_raw =
             unsafe { CreateMutexW(None, false, PCWSTR(mutex_wide.as_ptr())) }.map_err(|error| {
-                Error::InputBackend(format!("failed to create instance mutex: {error}"))
+                Error::Platform(format!("failed to create instance mutex: {error}"))
             })?;
         // SAFETY: `GetLastError` reads the thread-local error immediately after
         // `CreateMutexW` to distinguish a newly created mutex from an existing one.
@@ -152,7 +157,7 @@ mod ffi {
         // or opens the named auto-reset activation event.
         let activate_raw = unsafe { CreateEventW(None, false, false, PCWSTR(event_wide.as_ptr())) }
             .map_err(|error| {
-                Error::InputBackend(format!("failed to create activation event: {error}"))
+                Error::Platform(format!("failed to create activation event: {error}"))
             })?;
         let activate_event = OwnedHandle(activate_raw);
 
@@ -169,22 +174,17 @@ mod ffi {
         // unnamed manual-reset event.
         let shutdown_raw =
             unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map_err(|error| {
-                Error::InputBackend(format!("failed to create shutdown event: {error}"))
+                Error::Platform(format!("failed to create shutdown event: {error}"))
             })?;
         let shutdown_event = OwnedHandle(shutdown_raw);
 
-        let wait_handles = WaitHandles {
-            shutdown: shutdown_event.0.0 as usize,
-            activate: activate_event.0.0 as usize,
-        };
+        let shutdown_handle = SendHandle(shutdown_event.0);
+        let activate_handle = SendHandle(activate_event.0);
 
         let listener = thread::Builder::new()
             .name("key-companion-activate-listener".to_owned())
             .spawn(move || {
-                let handles = [
-                    HANDLE(wait_handles.shutdown as *mut core::ffi::c_void),
-                    HANDLE(wait_handles.activate as *mut core::ffi::c_void),
-                ];
+                let handles = [shutdown_handle.raw(), activate_handle.raw()];
                 loop {
                     // SAFETY: Both handles remain alive until `GuardInner::drop`
                     // signals `shutdown` and joins this thread.
@@ -202,7 +202,7 @@ mod ffi {
                 }
             })
             .map_err(|error| {
-                Error::InputBackend(format!("failed to spawn activation listener: {error}"))
+                Error::Platform(format!("failed to spawn activation listener: {error}"))
             })?;
 
         Ok(SingleInstanceOutcome::Primary(SingleInstanceGuard {
@@ -220,6 +220,7 @@ mod ffi {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -227,9 +228,11 @@ mod tests {
 
     #[test]
     fn secondary_instance_signals_primary_and_releases_cleanly() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let pid = std::process::id();
-        let mutex = format!("Local\\key-companion-test-mutex-{pid}");
-        let event = format!("Local\\key-companion-test-event-{pid}");
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mutex = format!("Local\\key-companion-test-mutex-{pid}-{seq}");
+        let event = format!("Local\\key-companion-test-event-{pid}-{seq}");
 
         let (tx, rx) = mpsc::channel();
         let primary = match acquire_named_single_instance(&mutex, &event, move || {
