@@ -3601,7 +3601,7 @@ dependencies = [
 
 [[package]]
 name = "key-companion"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "ctrlc",
@@ -3612,7 +3612,7 @@ dependencies = [
 
 [[package]]
 name = "key-companion-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -3621,7 +3621,7 @@ dependencies = [
 
 [[package]]
 name = "key-companion-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "ctrlc",
@@ -3634,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "key-companion-win"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hidapi",
  "key-companion-core",
